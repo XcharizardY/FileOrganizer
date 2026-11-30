@@ -3,12 +3,12 @@ import os
 import json
 from pathlib import Path
 from PyQt6.QtWidgets import (
-    QApplication, QSystemTrayIcon, QMenu, QFileDialog, 
+    QApplication, QSystemTrayIcon, QMenu, QFileDialog,
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QCheckBox,
     QScrollArea, QWidget, QLineEdit, QListWidget, QFrame, QMessageBox
 )
 from PyQt6.QtGui import QIcon, QAction
-from PyQt6.QtCore import QThread, Qt, pyqtSignal
+from PyQt6.QtCore import QThread, pyqtSignal
 
 from background_watcher import BackgroundWatcher
 import startup_manager
@@ -23,7 +23,7 @@ ICON_PATH = os.path.join(PROJECT_ROOT, "assets", "tray_icon.svg")
 MAIN_PY_PATH = os.path.join(SRC_DIR, "main.py")
 
 CATEGORIES_LIST = [
-    "Images", "Documents", "Spreadsheets", "Presentations", 
+    "Images", "Documents", "Spreadsheets", "Presentations",
     "Code", "Archives", "Videos", "Audio", "Executables", "Fonts", "Others"
 ]
 
@@ -32,7 +32,7 @@ class ScanResultsDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Scan Results")
         self.setFixedSize(560, 400)
-        
+
         self.setStyleSheet("""
             QDialog { background-color: #0b0b0d; }
             QWidget#scrollWidget { background-color: transparent; }
@@ -40,7 +40,7 @@ class ScanResultsDialog(QDialog):
             QLabel#dialogSubheader { color: #86868c; font-size: 12px; font-weight: 400; }
             QFrame#card { background-color: #16161a; border: 1px solid #26262b; border-radius: 8px; }
             QCheckBox { color: #e5e5e8; font-size: 13px; font-weight: 600; spacing: 10px; padding: 10px 4px; }
-            QCheckBox#matchPath { color: #86868c; font-size: 11px; font-weight: 400; margin-left: 28px; margin-top: -6px; }
+            QLabel#matchPath { color: #86868c; font-size: 11px; font-weight: 400; margin-left: 28px; margin-top: -6px; }
             QPushButton { background-color: #7a0518; color: #FFFFFF; border: none; padding: 9px 16px; border-radius: 6px; font-weight: 600; font-size: 12px; }
             QPushButton:hover { background-color: #9c0b24; }
             QPushButton:pressed { background-color: #5c0210; }
@@ -52,21 +52,21 @@ class ScanResultsDialog(QDialog):
             QScrollBar::handle:vertical:hover { background: #48484f; }
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
         """)
-        
+
         self.selected_results = {}
         self.checkboxes = {}
-        
+
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 20, 22, 20)
         layout.setSpacing(12)
-        
+
         title = QLabel("Destinations Found")
         title.setObjectName("dialogHeader")
         subtitle = QLabel("Uncheck any you don't want to apply.")
         subtitle.setObjectName("dialogSubheader")
         layout.addWidget(title)
         layout.addWidget(subtitle)
-        
+
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         card = QFrame()
@@ -74,7 +74,7 @@ class ScanResultsDialog(QDialog):
         scroll_layout = QVBoxLayout(card)
         scroll_layout.setContentsMargins(14, 10, 14, 10)
         scroll_layout.setSpacing(0)
-        
+
         for i, (cat, path) in enumerate(matches.items()):
             if i > 0:
                 divider = QFrame()
@@ -88,25 +88,25 @@ class ScanResultsDialog(QDialog):
             self.checkboxes[cat] = (chk, path)
             scroll_layout.addWidget(chk)
             scroll_layout.addWidget(path_lbl)
-            
+
         scroll_layout.addStretch()
         scroll.setWidget(card)
         layout.addWidget(scroll)
-        
+
         btn_layout = QHBoxLayout()
         btn_layout.setSpacing(10)
         btn_cancel = QPushButton("Cancel")
         btn_cancel.setObjectName("btnCancel")
         btn_cancel.clicked.connect(self.reject)
-        
+
         btn_apply = QPushButton("Apply Selected")
         btn_apply.clicked.connect(self.apply_selections)
-        
+
         btn_layout.addStretch()
         btn_layout.addWidget(btn_cancel)
         btn_layout.addWidget(btn_apply)
         layout.addLayout(btn_layout)
-        
+
     def apply_selections(self):
         self.selected_results = {cat: path for cat, (chk, path) in self.checkboxes.items() if chk.isChecked()}
         self.accept()
@@ -115,10 +115,10 @@ class SettingsWindow(QDialog):
     def __init__(self, watch_folders, use_chrono, routing_map, sort_ext, dashboard_db_path="", parent=None):
         super().__init__(parent)
         self.setWindowTitle("FileOrganizerStealth - Settings")
-        
-        self.setWindowIcon(QIcon(ICON_PATH)) 
+
+        self.setWindowIcon(QIcon(ICON_PATH))
         self.setFixedSize(660, 760)
-        
+
         self.setStyleSheet("""
             QDialog { background-color: #0b0b0d; }
             QWidget#scrollWidget { background-color: transparent; }
@@ -181,7 +181,7 @@ class SettingsWindow(QDialog):
             QPushButton#saveBtn:hover { background-color: #9c0b24; }
 
             QCheckBox { color: #e5e5e8; font-size: 12.5px; font-weight: 600; spacing: 10px; }
-            QCheckBox#checkboxHint { color: #86868c; font-size: 11px; font-weight: 400; margin-left: 28px; }
+            QLabel#checkboxHint { color: #86868c; font-size: 11px; font-weight: 400; margin-left: 28px; }
 
             QScrollArea { border: none; background: transparent; }
             QScrollBar:vertical { border: none; background: transparent; width: 8px; margin: 0; }
@@ -394,7 +394,7 @@ class SettingsWindow(QDialog):
 
     def run_smart_scan(self):
         home = Path.home()
-        
+
         # Added Archives to the scanner so it actually picks up your ZIP folder
         scan_targets = {
             "Documents": [home / "OneDrive" / "Documents", home / "Documents"],
@@ -406,14 +406,14 @@ class SettingsWindow(QDialog):
             "Presentations": [home / "OneDrive" / "Documents", home / "Documents"],
             "Archives": [home / "OneDrive" / "Documents", home / "Documents"]
         }
-        
+
         found_matches = {}
         for cat, paths in scan_targets.items():
             for p in paths:
                 if p.exists() and not self.path_inputs[cat].text():
                     if cat not in found_matches:
                         found_matches[cat] = str(p)
-                    break 
+                    break
 
         if found_matches:
             dialog = ScanResultsDialog(found_matches, self)
@@ -422,7 +422,7 @@ class SettingsWindow(QDialog):
                 if selected:
                     for cat, path in selected.items():
                         self.path_inputs[cat].setText(path)
-                    
+
                     self.chk_ext.setChecked(True)
                     self.btn_scan.setText("Scan Complete: Destinations Applied")
                     self.btn_scan.setStyleSheet("background-color: #2e7d32; color: white;")
@@ -452,14 +452,11 @@ class SettingsWindow(QDialog):
 
     def save_and_close(self):
         self.watch_folders = [self.list_widget.item(i).text() for i in range(self.list_widget.count())]
-        
-        for cat, txt in self.path_inputs.items():
-            val = txt.text().strip()
-            if val:
-                self.routing_map[cat] = val
-            elif cat in self.routing_map:
-                del self.routing_map[cat]
-                
+        self.routing_map = {
+            cat: txt.text().strip()
+            for cat, txt in self.path_inputs.items()
+            if txt.text().strip()
+        }
         self.use_chrono = self.chk_chrono.isChecked()
         self.sort_ext = self.chk_ext.isChecked()
         self.dashboard_db_path = self.txt_db_path.text().strip()
@@ -512,56 +509,93 @@ class StealthOrganizer:
     def __init__(self):
         self.app = QApplication(sys.argv)
         self.app.setQuitOnLastWindowClosed(False)
-        
+
         self.app.setWindowIcon(QIcon(ICON_PATH))
-        
+
         self.thread = None
         self.watch_folders, self.use_chronological, self.routing_map, self.sort_by_extension, self.dashboard_db_path = self.load_config()
         logger.info("FileOrganizerStealth starting up")
-        
+
         self.init_tray()
-        
+
         if self.watch_folders:
             self.start_watching()
         else:
             self.open_settings()
 
     def load_config(self):
-        if os.path.exists(CONFIG_PATH):
-            try:
-                with open(CONFIG_PATH, "r") as f:
-                    data = json.load(f)
-                    
-                    watch_folders = data.get("watch_folders", [])
-                    if not watch_folders and data.get("target_folder"):
-                        watch_folders = [data.get("target_folder")]
-                        
-                    return (
-                        watch_folders, 
-                        data.get("use_chronological", True), 
-                        data.get("routing_map", {}),
-                        data.get("sort_by_extension", False),
-                        data.get("dashboard_db_path", "")
-                    )
-            except Exception:
-                pass
-        return [], True, {}, False, ""
+        if not os.path.exists(CONFIG_PATH):
+            return [], True, {}, False, ""
+
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError) as e:
+            logger.warning(f"Could not read config '{CONFIG_PATH}': {e}")
+            return [], True, {}, False, ""
+
+        if not isinstance(data, dict):
+            logger.warning(f"Ignoring config '{CONFIG_PATH}': expected a JSON object")
+            return [], True, {}, False, ""
+
+        watch_folders = data.get("watch_folders", [])
+        if not isinstance(watch_folders, list):
+            watch_folders = []
+        if not watch_folders and isinstance(data.get("target_folder"), str):
+            watch_folders = [data["target_folder"]]
+        watch_folders = [
+            folder.strip() for folder in watch_folders
+            if isinstance(folder, str) and folder.strip()
+        ]
+
+        routing_map = data.get("routing_map", {})
+        if not isinstance(routing_map, dict):
+            routing_map = {}
+        else:
+            routing_map = {
+                category: path.strip()
+                for category, path in routing_map.items()
+                if isinstance(category, str) and isinstance(path, str) and path.strip()
+            }
+
+        dashboard_db_path = data.get("dashboard_db_path", "")
+        if not isinstance(dashboard_db_path, str):
+            dashboard_db_path = ""
+
+        return (
+            watch_folders,
+            bool(data.get("use_chronological", True)),
+            routing_map,
+            bool(data.get("sort_by_extension", False)),
+            dashboard_db_path,
+        )
 
     def save_config(self, folders, chrono, routing_map, sort_ext, dashboard_db_path=""):
-        with open(CONFIG_PATH, "w") as f:
-            json.dump({
-                "watch_folders": folders, 
-                "use_chronological": chrono,
-                "routing_map": routing_map,
-                "sort_by_extension": sort_ext,
-                "dashboard_db_path": dashboard_db_path
-            }, f, indent=4)
+        tmp_path = f"{CONFIG_PATH}.tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "watch_folders": folders,
+                    "use_chronological": chrono,
+                    "routing_map": routing_map,
+                    "sort_by_extension": sort_ext,
+                    "dashboard_db_path": dashboard_db_path
+                }, f, indent=4, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, CONFIG_PATH)
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
     def init_tray(self):
         self.tray = QSystemTrayIcon()
         if os.path.exists(ICON_PATH):
             self.tray.setIcon(QIcon(ICON_PATH))
-            
+
         self.menu = QMenu()
         self.settings_action = QAction("Settings")
         self.settings_action.triggered.connect(self.open_settings)
@@ -572,41 +606,60 @@ class StealthOrganizer:
         self.menu.addAction(self.quit_action)
 
         self.tray.setContextMenu(self.menu)
-        
-        status = f"Watching {len(self.watch_folders)} folder(s)" if self.watch_folders else "FileOrganizerStealth (Idle)"
-        self.tray.setToolTip(f"FileOrganizerStealth Active\n{status}")
+
+        if self.watch_folders:
+            self.tray.setToolTip(f"FileOrganizerStealth Active\nWatching {len(self.watch_folders)} folder(s)")
+        else:
+            self.tray.setToolTip("FileOrganizerStealth (Idle)")
         self.tray.show()
 
     def open_settings(self):
         dialog = SettingsWindow(self.watch_folders, self.use_chronological, self.routing_map, self.sort_by_extension, self.dashboard_db_path)
-        if dialog.exec(): 
+        if dialog.exec():
             self.watch_folders = dialog.watch_folders
             self.use_chronological = dialog.use_chrono
             self.routing_map = dialog.routing_map
             self.sort_by_extension = dialog.sort_ext
             self.dashboard_db_path = dialog.dashboard_db_path
-            
-            self.save_config(self.watch_folders, self.use_chronological, self.routing_map, self.sort_by_extension, self.dashboard_db_path)
-            
-            if self.watch_folders:
-                self.tray.setToolTip(f"FileOrganizerStealth Active\nWatching {len(self.watch_folders)} folder(s)")
-                self.start_watching()
+
+            try:
+                self.save_config(
+                    self.watch_folders,
+                    self.use_chronological,
+                    self.routing_map,
+                    self.sort_by_extension,
+                    self.dashboard_db_path,
+                )
+            except (OSError, TypeError, ValueError) as e:
+                logger.error(f"Failed to save config '{CONFIG_PATH}': {e}")
+                QMessageBox.warning(
+                    self,
+                    "Could Not Save Settings",
+                    f"Your settings are active for this session, but couldn't be written to:\n{CONFIG_PATH}\n\nError: {e}",
+                )
+
+            self.start_watching()
 
     def start_watching(self):
         if self.thread and self.thread.isRunning():
             self.thread.stop()
-            
-        if self.watch_folders:
-            self.thread = WatcherThread(
-                self.watch_folders,
-                self.use_chronological,
-                self.routing_map,
-                self.sort_by_extension,
-                dashboard_db_path=self.dashboard_db_path,
-            )
-            self.thread.file_organized.connect(self.show_organize_alert)
-            self.thread.start()
-            self.tray.showMessage("FileOrganizerStealth Active", f"Silently organizing {len(self.watch_folders)} folder(s)", QSystemTrayIcon.MessageIcon.Information, 2000)
+        self.thread = None
+
+        if not self.watch_folders:
+            self.tray.setToolTip("FileOrganizerStealth (Idle)")
+            return
+
+        self.thread = WatcherThread(
+            self.watch_folders,
+            self.use_chronological,
+            self.routing_map,
+            self.sort_by_extension,
+            dashboard_db_path=self.dashboard_db_path,
+        )
+        self.thread.file_organized.connect(self.show_organize_alert)
+        self.thread.start()
+        self.tray.setToolTip(f"FileOrganizerStealth Active\nWatching {len(self.watch_folders)} folder(s)")
+        self.tray.showMessage("FileOrganizerStealth Active", f"Silently organizing {len(self.watch_folders)} folder(s)", QSystemTrayIcon.MessageIcon.Information, 2000)
 
     def show_organize_alert(self, message):
         self.tray.showMessage("Stealth Organizer", f"Organized: {message}", QSystemTrayIcon.MessageIcon.Information, 3000)

@@ -38,7 +38,7 @@ def _launch_command(main_py_path: str) -> str:
     isn't found alongside it, falls back to whatever launched this process.
     """
     python_exe = sys.executable
-    pythonw_exe = python_exe.replace("python.exe", "pythonw.exe")
+    pythonw_exe = os.path.join(os.path.dirname(python_exe), "pythonw.exe")
     exe_to_use = pythonw_exe if os.path.exists(pythonw_exe) else python_exe
     return f'"{exe_to_use}" "{main_py_path}"'
 

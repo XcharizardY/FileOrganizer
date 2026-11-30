@@ -106,49 +106,55 @@ def sort_folder(folder, use_chronological=True, routing_map=None, sort_by_extens
     active_projects = active_projects or []
     actions = []
 
-    # iterdir() only looks at the top layer. We explicitly check is_file() 
+    # iterdir() only looks at the top layer. We explicitly check is_file()
     # so it completely ignores any existing folders inside Downloads.
-    for file in folder.iterdir():
-        if not file.is_file():
-            continue
+    try:
+        entries = list(folder.iterdir())
+    except OSError as e:
+        logger.error(f"Could not scan '{folder}': {e}")
+        return actions
 
-        ext = file.suffix.lower()
-        if ext in IGNORED_EXTENSIONS or not ext:
-            continue
-
-        if not is_file_stable(file):
-            logger.info(f"Skipping '{file.name}' - still being written, will retry next cycle")
-            continue
-
-        base_category = CATEGORIES.get(ext, "Others")
-        custom_path = routing_map.get(base_category)
-
-        # Build the target path
-        if sort_by_extension:
-            ext_folder_name = ext.replace(".", "").upper()
-            if custom_path:
-                target_dir = Path(custom_path) / ext_folder_name
-            else:
-                target_dir = folder / ext_folder_name
-        else:
-            if custom_path:
-                target_dir = Path(custom_path)
-            else:
-                target_dir = folder / base_category
-
-        if use_chronological:
-            timestamp = file.stat().st_mtime 
-            date_subfolder = datetime.datetime.fromtimestamp(timestamp).strftime("%Y/%B")
-            target_dir = target_dir / date_subfolder
-
-        # Resolve dashboard metadata (project/client/doc-type) - this is
-        # purely informational and never changes target_dir above.
-        doc_category, project_id, client_id, project_name = resolve_metadata(file.name, active_projects)
-
+    for file in entries:
         try:
+            if not file.is_file():
+                continue
+
+            ext = file.suffix.lower()
+            if ext in IGNORED_EXTENSIONS or not ext:
+                continue
+
+            if not is_file_stable(file):
+                logger.info(f"Skipping '{file.name}' - still being written, will retry next cycle")
+                continue
+
+            base_category = CATEGORIES.get(ext, "Others")
+            custom_path = routing_map.get(base_category)
+
+            # Build the target path
+            if sort_by_extension:
+                ext_folder_name = ext.replace(".", "").upper()
+                if custom_path:
+                    target_dir = Path(custom_path) / ext_folder_name
+                else:
+                    target_dir = folder / ext_folder_name
+            else:
+                if custom_path:
+                    target_dir = Path(custom_path)
+                else:
+                    target_dir = folder / base_category
+
+            if use_chronological:
+                timestamp = file.stat().st_mtime
+                date_subfolder = datetime.datetime.fromtimestamp(timestamp).strftime("%Y/%B")
+                target_dir = target_dir / date_subfolder
+
+            # Resolve dashboard metadata (project/client/doc-type) - this is
+            # purely informational and never changes target_dir above.
+            doc_category, project_id, client_id, project_name = resolve_metadata(file.name, active_projects)
+
             target_dir.mkdir(parents=True, exist_ok=True)
             new_path = get_unique_path(target_dir, file)
-            
+
             if file != new_path:
                 shutil.move(str(file), new_path)
                 actions.append({
@@ -162,6 +168,8 @@ def sort_folder(folder, use_chronological=True, routing_map=None, sort_by_extens
                     "project_name": project_name,
                 })
         except Exception as e:
-            logger.error(f"Error moving '{file.name}': {e}")
+            # A file can vanish or be locked between the directory listing
+            # and the move. Keep processing the rest of the folder.
+            logger.error(f"Error organizing '{file.name}': {e}")
 
     return actions

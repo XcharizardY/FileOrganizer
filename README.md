@@ -49,6 +49,17 @@ This is also exactly what happens automatically if you enable **Launch automatic
 
 ---
 
+## Running Tests
+
+The test suite covers the sorting engine, dashboard bridge, config handling, and a headless GUI smoke test:
+
+```bash
+pip install pytest
+python -m pytest
+```
+
+---
+
 ## Config Format
 
 The app saves your routing preferences in a `config.json` file in the root directory. Settings update automatically when using the UI, but you can also edit this file directly:

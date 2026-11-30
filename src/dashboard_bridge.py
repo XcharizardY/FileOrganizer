@@ -9,6 +9,7 @@ logging a routed file so the JavaFX dashboard can pick it up.
 """
 
 import sqlite3
+from contextlib import closing
 from typing import List, Dict, Optional
 
 from logger_setup import get_logger
@@ -40,22 +41,27 @@ class DashboardBridge:
     def _get_connection(self) -> sqlite3.Connection:
         # 10s timeout lets Python wait if the JavaFX app is mid-write.
         conn = sqlite3.connect(self.db_path, timeout=10.0)
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA busy_timeout = 5000;")
-        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA busy_timeout = 5000;")
+            conn.row_factory = sqlite3.Row
+        except Exception:
+            conn.close()
+            raise
         return conn
 
     def _ensure_schema(self):
         try:
-            with self._get_connection() as conn:
+            with closing(self._get_connection()) as conn:
                 conn.executescript(SCHEMA)
+                conn.commit()
         except Exception as e:
             logger.error(f"Failed to ensure schema: {e}")
 
     def get_active_projects(self) -> List[Dict]:
         """Fetch active projects + client names to match against filenames."""
         try:
-            with self._get_connection() as conn:
+            with closing(self._get_connection()) as conn:
                 cursor = conn.cursor()
                 query = """
                     SELECT p.id AS project_id, p.name AS project_name,
@@ -74,7 +80,7 @@ class DashboardBridge:
                       file_type: Optional[str] = None) -> None:
         """Insert a routed-file record for the JavaFX dashboard to consume."""
         try:
-            with self._get_connection() as conn:
+            with closing(self._get_connection()) as conn:
                 conn.execute("""
                     INSERT INTO project_documents
                     (project_id, client_id, file_name, file_path, file_type, category, status)

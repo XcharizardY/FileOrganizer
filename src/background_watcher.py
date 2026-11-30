@@ -1,4 +1,3 @@
-import time
 import threading
 from pathlib import Path
 from ai_sorter import sort_folder
@@ -69,10 +68,9 @@ class BackgroundWatcher:
                     except Exception as e:
                         logger.error(f"Engine crash in '{folder}': {e}")
 
-            for _ in range(5):
-                if self._stop_event.is_set():
-                    break
-                time.sleep(1)
+            # Wake immediately if stop() is called instead of finishing the
+            # full poll interval.
+            self._stop_event.wait(5)
 
     def stop(self):
         logger.info("Watcher stopped")
