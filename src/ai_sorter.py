@@ -1,7 +1,9 @@
+import datetime
+import fnmatch
 import re
 import shutil
+import stat
 import time
-import datetime
 from pathlib import Path
 
 from logger_setup import get_logger
@@ -22,6 +24,8 @@ CATEGORIES = {
 }
 
 IGNORED_EXTENSIONS = {".crdownload", ".part", ".tmp", ".download"}
+PROTECTED_FILENAMES = {"config.json"}
+PROTECTED_PREFIXES = ("stealth_organizer.log", "history.db")
 
 # Keyword-based document typing for dashboard logging (separate from the
 # extension-based CATEGORIES used for physical routing above).
@@ -70,40 +74,90 @@ def get_unique_path(target_dir, filepath):
     return new_path
 
 
-def is_file_stable(file_path: Path, wait_seconds: float = 1.0) -> bool:
-    """Guards against apps that write straight to a final extension
-    (no .part/.crdownload staging name) rather than locking the file.
-
-    Only files modified in the last 10 seconds actually pay the 1s wait -
-    anything older is already-settled and gets skipped instantly. Without
-    that shortcut, every file in the watched folder would eat a 1s sleep
-    on every single 5s poll cycle, which for a folder with 20+ files would
-    make the watcher fall permanently behind its own polling interval.
-    """
+def _same_path(first: Path, second: Path) -> bool:
     try:
-        stat_before = file_path.stat()
+        return first.resolve() == second.resolve()
     except OSError:
-        return False
+        return first == second
 
-    if time.time() - stat_before.st_mtime > 10:
+
+def _is_protected(file_path: Path) -> bool:
+    name = file_path.name.lower()
+    return name in PROTECTED_FILENAMES or name.startswith(PROTECTED_PREFIXES)
+
+
+def _matches_ignore_pattern(file_name: str, patterns) -> bool:
+    name = file_name.lower()
+    return any(fnmatch.fnmatch(name, pattern.lower()) for pattern in patterns)
+
+
+def _is_hidden_or_system(file_path: Path, stat_result) -> bool:
+    if file_path.name.startswith("."):
         return True
+    attributes = getattr(stat_result, "st_file_attributes", 0)
+    hidden_bits = (
+        getattr(stat, "FILE_ATTRIBUTE_HIDDEN", 0)
+        | getattr(stat, "FILE_ATTRIBUTE_SYSTEM", 0)
+    )
+    return bool(attributes & hidden_bits)
 
-    size_before = stat_before.st_size
-    time.sleep(wait_seconds)
 
+def _choose_destination(target_dir: Path, source: Path, duplicate_policy: str):
+    """Return (destination, overwrite, skip_reason)."""
+    destination = target_dir / source.name
+    if _same_path(destination, source):
+        return None, False, "already in destination"
+
+    if not destination.exists():
+        return destination, False, None
+
+    if duplicate_policy == "skip":
+        return None, False, "destination already exists"
+
+    if duplicate_policy == "overwrite":
+        if destination.is_dir():
+            return None, False, "destination path is a directory"
+        return destination, True, None
+
+    return get_unique_path(target_dir, source), False, None
+
+
+def _move_file(source: Path, destination: Path, overwrite: bool) -> None:
+    if not overwrite:
+        shutil.move(str(source), str(destination))
+        return
+
+    # Keep the existing destination recoverable until the new file has
+    # actually landed, then remove the backup.
+    backup = get_unique_path(destination.parent, destination)
+    destination.replace(backup)
     try:
-        size_after = file_path.stat().st_size
-    except OSError:
-        # File vanished mid-check (e.g. renamed by the downloader) - treat
-        # as unstable so this cycle skips it rather than crashing.
-        return False
+        shutil.move(str(source), str(destination))
+    except Exception:
+        backup.replace(destination)
+        raise
+    else:
+        try:
+            backup.unlink()
+        except OSError as e:
+            logger.warning(f"Could not remove overwrite backup '{backup}': {e}")
 
-    return size_before == size_after
 
-def sort_folder(folder, use_chronological=True, routing_map=None, sort_by_extension=False, active_projects=None):
+def sort_folder(
+    folder,
+    use_chronological=True,
+    routing_map=None,
+    sort_by_extension=False,
+    active_projects=None,
+    duplicate_policy="rename",
+    ignore_patterns=None,
+    ignore_hidden=True,
+    min_file_age_seconds=10,
+):
     folder = Path(folder)
     routing_map = routing_map or {}
     active_projects = active_projects or []
+    ignore_patterns = ignore_patterns or []
     actions = []
 
     # iterdir() only looks at the top layer. We explicitly check is_file()
@@ -116,16 +170,34 @@ def sort_folder(folder, use_chronological=True, routing_map=None, sort_by_extens
 
     for file in entries:
         try:
-            if not file.is_file():
+            if file.is_symlink() or not file.is_file():
+                continue
+
+            if _is_protected(file):
                 continue
 
             ext = file.suffix.lower()
             if ext in IGNORED_EXTENSIONS or not ext:
                 continue
 
-            if not is_file_stable(file):
-                logger.info(f"Skipping '{file.name}' - still being written, will retry next cycle")
+            if ignore_patterns and _matches_ignore_pattern(file.name, ignore_patterns):
+                logger.info(f"Skipping '{file.name}' - matches an ignore pattern")
                 continue
+
+            stat_result = file.stat()
+
+            if ignore_hidden and _is_hidden_or_system(file, stat_result):
+                logger.info(f"Skipping '{file.name}' - hidden or system file")
+                continue
+
+            if min_file_age_seconds > 0:
+                age = time.time() - stat_result.st_mtime
+                if age < min_file_age_seconds:
+                    logger.info(
+                        f"Waiting for '{file.name}' to settle "
+                        f"({age:.0f}s < {min_file_age_seconds}s)"
+                    )
+                    continue
 
             base_category = CATEGORIES.get(ext, "Others")
             custom_path = routing_map.get(base_category)
@@ -144,29 +216,37 @@ def sort_folder(folder, use_chronological=True, routing_map=None, sort_by_extens
                     target_dir = folder / base_category
 
             if use_chronological:
-                timestamp = file.stat().st_mtime
-                date_subfolder = datetime.datetime.fromtimestamp(timestamp).strftime("%Y/%B")
+                date_subfolder = datetime.datetime.fromtimestamp(
+                    stat_result.st_mtime
+                ).strftime("%Y/%B")
                 target_dir = target_dir / date_subfolder
 
             # Resolve dashboard metadata (project/client/doc-type) - this is
             # purely informational and never changes target_dir above.
-            doc_category, project_id, client_id, project_name = resolve_metadata(file.name, active_projects)
+            doc_category, project_id, client_id, project_name = resolve_metadata(
+                file.name, active_projects
+            )
 
             target_dir.mkdir(parents=True, exist_ok=True)
-            new_path = get_unique_path(target_dir, file)
+            destination, overwrite, skip_reason = _choose_destination(
+                target_dir, file, duplicate_policy
+            )
+            if skip_reason:
+                logger.info(f"Skipping '{file.name}': {skip_reason}")
+                continue
 
-            if file != new_path:
-                shutil.move(str(file), new_path)
-                actions.append({
-                    "filename": file.name,
-                    "dest_path": str(new_path),
-                    "file_type": ext,
-                    "base_category": base_category,
-                    "doc_category": doc_category,
-                    "project_id": project_id,
-                    "client_id": client_id,
-                    "project_name": project_name,
-                })
+            _move_file(file, destination, overwrite)
+            actions.append({
+                "filename": file.name,
+                "source_path": str(file),
+                "dest_path": str(destination),
+                "file_type": ext,
+                "base_category": base_category,
+                "doc_category": doc_category,
+                "project_id": project_id,
+                "client_id": client_id,
+                "project_name": project_name,
+            })
         except Exception as e:
             # A file can vanish or be locked between the directory listing
             # and the move. Keep processing the rest of the folder.

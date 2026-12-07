@@ -121,3 +121,190 @@ def test_get_unique_path_increments_counter(tmp_path):
     (target_dir / "photo (1).jpg").write_text("2", encoding="utf-8")
 
     assert get_unique_path(target_dir, source) == target_dir / "photo (2).jpg"
+
+
+def _aged_file(folder: Path, name: str, content: str = "demo") -> Path:
+    path = folder / name
+    path.write_text(content, encoding="utf-8")
+    _age_file(path)
+    return path
+
+
+def test_duplicate_policy_skip_keeps_existing_file(tmp_path):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    docs = tmp_path / "Docs"
+    docs.mkdir()
+    source = _aged_file(downloads, "report.pdf", "new")
+    existing = docs / "report.pdf"
+    existing.write_text("old", encoding="utf-8")
+
+    actions = sort_folder(
+        downloads,
+        use_chronological=False,
+        routing_map={"Documents": str(docs)},
+        duplicate_policy="skip",
+    )
+
+    assert actions == []
+    assert existing.read_text(encoding="utf-8") == "old"
+    assert source.read_text(encoding="utf-8") == "new"
+
+
+def test_duplicate_policy_overwrite_replaces_destination(tmp_path):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    docs = tmp_path / "Docs"
+    docs.mkdir()
+    source = _aged_file(downloads, "report.pdf", "new")
+    existing = docs / "report.pdf"
+    existing.write_text("old", encoding="utf-8")
+
+    actions = sort_folder(
+        downloads,
+        use_chronological=False,
+        routing_map={"Documents": str(docs)},
+        duplicate_policy="overwrite",
+    )
+
+    assert len(actions) == 1
+    assert not source.exists()
+    assert existing.read_text(encoding="utf-8") == "new"
+    assert [path.name for path in docs.iterdir()] == ["report.pdf"]
+
+
+def test_ignore_patterns_keep_matching_files_in_place(tmp_path):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    docs = tmp_path / "Docs"
+    _aged_file(downloads, "draft-invoice.pdf")
+    _aged_file(downloads, "final-invoice.pdf")
+
+    actions = sort_folder(
+        downloads,
+        use_chronological=False,
+        routing_map={"Documents": str(docs)},
+        ignore_patterns=["draft-*"],
+    )
+
+    assert [action["filename"] for action in actions] == ["final-invoice.pdf"]
+    assert (downloads / "draft-invoice.pdf").is_file()
+    assert (docs / "final-invoice.pdf").is_file()
+
+
+def test_hidden_files_are_skipped(tmp_path):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    docs = tmp_path / "Docs"
+    _aged_file(downloads, ".secret.pdf")
+
+    actions = sort_folder(
+        downloads,
+        use_chronological=False,
+        routing_map={"Documents": str(docs)},
+        ignore_hidden=True,
+    )
+
+    assert actions == []
+    assert (downloads / ".secret.pdf").is_file()
+
+
+def test_hidden_files_can_be_sorted_when_enabled(tmp_path):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    docs = tmp_path / "Docs"
+    _aged_file(downloads, ".secret.pdf")
+
+    actions = sort_folder(
+        downloads,
+        use_chronological=False,
+        routing_map={"Documents": str(docs)},
+        ignore_hidden=False,
+    )
+
+    assert [action["filename"] for action in actions] == [".secret.pdf"]
+    assert (docs / ".secret.pdf").is_file()
+
+
+def test_app_files_are_protected(tmp_path):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    docs = tmp_path / "Docs"
+    protected = [
+        "config.json",
+        "history.db",
+        "stealth_organizer.log",
+        "stealth_organizer.log.1",
+    ]
+    for name in protected:
+        _aged_file(downloads, name)
+
+    actions = sort_folder(
+        downloads,
+        use_chronological=False,
+        routing_map={"Documents": str(docs), "Code": str(docs)},
+        min_file_age_seconds=0,
+    )
+
+    assert actions == []
+    assert all((downloads / name).is_file() for name in protected)
+
+
+def test_new_files_wait_for_settle_window(tmp_path):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    docs = tmp_path / "Docs"
+    source = downloads / "fresh.pdf"
+    source.write_text("demo", encoding="utf-8")
+
+    actions = sort_folder(
+        downloads,
+        use_chronological=False,
+        routing_map={"Documents": str(docs)},
+        min_file_age_seconds=60,
+    )
+
+    assert actions == []
+    assert source.is_file()
+    assert not docs.exists()
+
+
+def test_actions_include_source_path(tmp_path):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    docs = tmp_path / "Docs"
+    source = _aged_file(downloads, "report.pdf")
+
+    actions = sort_folder(
+        downloads,
+        use_chronological=False,
+        routing_map={"Documents": str(docs)},
+    )
+
+    assert actions[0]["source_path"] == str(source)
+    assert actions[0]["dest_path"] == str(docs / "report.pdf")
+
+
+def test_symlinks_are_skipped(tmp_path):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    docs = tmp_path / "Docs"
+    target = tmp_path / "target.pdf"
+    target.write_text("demo", encoding="utf-8")
+    link = downloads / "link.pdf"
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        import pytest
+        pytest.skip("Symlink creation is not permitted on this machine")
+
+    actions = sort_folder(
+        downloads,
+        use_chronological=False,
+        routing_map={"Documents": str(docs)},
+        min_file_age_seconds=0,
+    )
+
+    assert actions == []
+    assert link.is_symlink()
+    assert not (docs / "link.pdf").exists()
