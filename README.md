@@ -14,7 +14,12 @@ Unlike standard file managers, FileOrganizerStealth runs invisibly in the system
 * Smart System Scan to automatically find existing Windows and OneDrive destination folders
 * Chronological sub-sorting to organize files by `Year/Month`
 * Stealth operation via the Windows system tray with zero desktop clutter
-* Built-in collision handling and safety nets to skip locked files
+* Built-in collision handling with configurable duplicate policy: rename the new file, skip it, or overwrite the existing one
+* Safety rules for ignore patterns, hidden/system files, symlinks, and app-owned files (`config.json`, logs, history)
+* Configurable settle window (10 seconds by default) so files are not moved while they are still being written
+* Move history with one-click undo from the tray, stored locally in `history.db`
+* Tray controls for pause/resume, Scan Now, move history, settings, and logs
+* Single-instance guard so two copies cannot watch and move the same folders
 * Skips files that are still actively downloading, even ones that write directly to their final extension instead of a `.part`/`.crdownload` staging name
 * Optional launch at Windows login, registered silently via the registry (no console window)
 * Rotating log file (`stealth_organizer.log`) with a one-click "View Logs" button, since a tray app has no visible console
@@ -51,7 +56,7 @@ This is also exactly what happens automatically if you enable **Launch automatic
 
 ## Running Tests
 
-The test suite covers the sorting engine, dashboard bridge, config handling, and a headless GUI smoke test:
+The test suite covers the sorting engine and safety rules, move history/undo, dashboard bridge, config handling, and headless GUI/tray smoke tests:
 
 ```bash
 pip install pytest
@@ -66,6 +71,7 @@ The app saves your routing preferences in a `config.json` file in the root direc
 
 ```json
 {
+    "config_version": 2,
     "watch_folders": [
         "C:/Users/saidm/Downloads"
     ],
@@ -77,7 +83,11 @@ The app saves your routing preferences in a `config.json` file in the root direc
         "Archives": "C:\\Users\\saidm\\OneDrive\\Documents"
     },
     "sort_by_extension": true,
-    "dashboard_db_path": "C:\\Users\\saidm\\OneDrive\\Documents\\VS code\\FreelanceDashboard\\data\\freelance.db"
+    "dashboard_db_path": "C:\\Users\\saidm\\OneDrive\\Documents\\VS code\\FreelanceDashboard\\data\\freelance.db",
+    "duplicate_policy": "rename",
+    "ignore_patterns": ["desktop.ini", "Thumbs.db", "~$*", ".DS_Store"],
+    "ignore_hidden": true,
+    "min_file_age_seconds": 10
 }
 
 ```
@@ -87,6 +97,10 @@ Notes:
 * If a category is left out of `routing_map` (or left blank in the UI), files of that type will be sorted locally inside the watched folder.
 * `sort_by_extension` forces the engine to append exact folders (like `\ZIP`) to the end of the routing path.
 * `dashboard_db_path` is optional. Leave it blank (or omit it) to run the organizer standalone with no dashboard integration.
+* `duplicate_policy` is `rename` (keep both files), `skip` (leave the existing destination untouched), or `overwrite` (replace it).
+* `ignore_patterns` are glob patterns applied to file names. `ignore_hidden` also skips Windows hidden/system files, dotfiles, and symlinks.
+* `min_file_age_seconds` defers files until they have been unchanged for that many seconds. The settings UI limits it to 0–300.
+* Older `config.json` files are migrated on load; `target_folder` is still accepted as a legacy single watched folder.
 
 ---
 
@@ -105,7 +119,7 @@ The engine automatically recognizes and categorizes:
 * **Executables**: `.exe`, `.msi`, `.apk`, `.bat`
 * **Fonts**: `.ttf`, `.otf`
 
-Files still being downloaded are skipped rather than moved mid-write. Anything with a `.crdownload`, `.part`, `.tmp`, or `.download` extension is ignored outright; anything else that was modified in the last 10 seconds gets a quick size-stability check (if its size is still changing, it's skipped and retried on the next poll cycle).
+Files still being downloaded are skipped rather than moved mid-write. Anything with a `.crdownload`, `.part`, `.tmp`, or `.download` extension is ignored outright; anything else waits until it has been unchanged for the configured settle window (10 seconds by default) and is retried on the next poll cycle.
 
 ---
 
@@ -127,14 +141,21 @@ Leave the field blank to run fully standalone.
 
 All lifecycle events, file moves, skips, and errors are written to `stealth_organizer.log` in the project root, since the tray app has no visible console to print to. The log rotates automatically at 2MB (keeping 3 backups) so it won't grow unbounded.
 
-Open it directly via **Settings → Startup & Diagnostics → View Logs**, or from the file itself.
+Move history is kept separately in `history.db` (latest 1,000 moves) so **Move History → Undo Selected** works even when the dashboard link is disabled.
+
+Open the log directly via **Settings → Startup & Diagnostics → View Logs**, or from the file itself.
 
 ---
 
 ## Usage
 
 * **Open Settings**: Right-click the tray icon and select "Settings"
+* **Pause / Resume Watching**: Temporarily stop moving files without quitting the app
+* **Scan Now**: Wake the watcher immediately instead of waiting for the next poll
+* **Move History**: Review recent moves, undo one, or open its destination folder
+* **Open Logs**: Jump straight to the rotating log file
 * **Watched Folders**: Add or remove the folders the app monitors
+* **File Handling**: Choose the duplicate policy, settle window, hidden-file handling, and ignore patterns
 * **Sorting Behavior**: Toggle exact file-type folders and chronological (`Year/Month`) sub-sorting, or run a Smart Scan to auto-detect existing Windows/OneDrive destinations
 * **FreelanceDashboard Link**: Optionally point at a shared `freelance.db` to log organized files against your projects
 * **Startup & Diagnostics**: Enable launch-at-login, or open the log file
