@@ -1,24 +1,46 @@
-import sys
 import os
-import json
+import sys
+import tempfile
+from dataclasses import replace
 from pathlib import Path
-from PyQt6.QtWidgets import (
-    QApplication, QSystemTrayIcon, QMenu, QFileDialog,
-    QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QCheckBox,
-    QScrollArea, QWidget, QLineEdit, QListWidget, QFrame, QMessageBox
-)
-from PyQt6.QtGui import QIcon, QAction
-from PyQt6.QtCore import QThread, pyqtSignal
 
-from background_watcher import BackgroundWatcher
+from PyQt6.QtCore import QLockFile, QThread, pyqtSignal
+from PyQt6.QtGui import QAction, QIcon
+from PyQt6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
+)
+
 import startup_manager
-from logger_setup import get_logger, LOG_PATH
+from background_watcher import BackgroundWatcher
+from config_store import load_config as load_app_config
+from config_store import save_config as save_app_config
+from history import MoveHistory
+from history_dialog import HistoryDialog
+from logger_setup import LOG_PATH, get_logger
 
 logger = get_logger()
 
 SRC_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(SRC_DIR)
 CONFIG_PATH = os.path.join(PROJECT_ROOT, "config.json")
+HISTORY_PATH = os.path.join(PROJECT_ROOT, "history.db")
 ICON_PATH = os.path.join(PROJECT_ROOT, "assets", "FileOrganizerStealth.png")
 TRAY_ICON_PATH = os.path.join(PROJECT_ROOT, "assets", "tray_icon.png")
 MAIN_PY_PATH = os.path.join(SRC_DIR, "main.py")
@@ -35,6 +57,17 @@ def load_icon(*paths):
         if os.path.exists(path):
             return QIcon(path)
     return QIcon()
+
+
+def instance_lock_path():
+    """Return a per-user path for the single-instance lock file."""
+    base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+    folder = os.path.join(base, "FileOrganizerStealth")
+    try:
+        os.makedirs(folder, exist_ok=True)
+    except OSError:
+        folder = tempfile.gettempdir()
+    return os.path.join(folder, "app.lock")
 
 
 class ScanResultsDialog(QDialog):
@@ -122,8 +155,9 @@ class ScanResultsDialog(QDialog):
         self.accept()
 
 class SettingsWindow(QDialog):
-    def __init__(self, watch_folders, use_chrono, routing_map, sort_ext, dashboard_db_path="", parent=None):
+    def __init__(self, config, parent=None):
         super().__init__(parent)
+        self.config = config
         self.setWindowTitle("FileOrganizerStealth - Settings")
 
         self.setWindowIcon(load_icon(ICON_PATH))
@@ -145,7 +179,7 @@ class SettingsWindow(QDialog):
             QLabel#dialogHeader { color: #FFFFFF; font-size: 19px; font-weight: 800; }
             QLabel#dialogSubheader { color: #86868c; font-size: 12px; font-weight: 400; }
 
-            QLineEdit, QListWidget {
+            QLineEdit, QListWidget, QComboBox, QSpinBox {
                 background-color: #0b0b0d;
                 color: #f2f2f2;
                 border: 1px solid #2b2b30;
@@ -154,8 +188,18 @@ class SettingsWindow(QDialog):
                 font-size: 12px;
                 font-weight: 400;
             }
-            QLineEdit:focus, QListWidget:focus { border: 1px solid #9c0b24; }
+            QLineEdit:focus, QListWidget:focus, QComboBox:focus, QSpinBox:focus {
+                border: 1px solid #9c0b24;
+            }
             QListWidget::item { padding: 3px 2px; }
+            QComboBox::drop-down { border: none; width: 22px; }
+            QComboBox QAbstractItemView {
+                background-color: #16161a;
+                color: #f2f2f2;
+                border: 1px solid #2b2b30;
+                selection-background-color: #7a0518;
+                selection-color: #ffffff;
+            }
 
             QPushButton {
                 background-color: #7a0518;
@@ -200,11 +244,6 @@ class SettingsWindow(QDialog):
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
         """)
 
-        self.watch_folders = watch_folders
-        self.use_chrono = use_chrono
-        self.routing_map = routing_map or {}
-        self.sort_ext = sort_ext
-        self.dashboard_db_path = dashboard_db_path or ""
         self.path_inputs = {}
 
         outer_layout = QVBoxLayout(self)
@@ -239,7 +278,7 @@ class SettingsWindow(QDialog):
         watch_row.setSpacing(10)
         self.list_widget = QListWidget()
         self.list_widget.setFixedHeight(76)
-        self.list_widget.addItems(self.watch_folders)
+        self.list_widget.addItems(self.config.watch_folders)
         watch_row.addWidget(self.list_widget)
 
         watch_btn_col = QVBoxLayout()
@@ -261,12 +300,12 @@ class SettingsWindow(QDialog):
         behavior_layout.addWidget(self._section_title("Sorting Behavior"))
 
         self.chk_ext = QCheckBox("Organize into exact file-type folders")
-        self.chk_ext.setChecked(self.sort_ext)
+        self.chk_ext.setChecked(self.config.sort_by_extension)
         behavior_layout.addWidget(self.chk_ext)
         behavior_layout.addWidget(self._checkbox_hint("e.g. PDF/, DOCX/, ZIP/ instead of one general folder per category"))
 
         self.chk_chrono = QCheckBox("Enable chronological sub-folders")
-        self.chk_chrono.setChecked(self.use_chrono)
+        self.chk_chrono.setChecked(self.config.use_chronological)
         behavior_layout.addWidget(self.chk_chrono)
         behavior_layout.addWidget(self._checkbox_hint("Adds a Year/Month sub-folder inside each destination"))
 
@@ -276,6 +315,51 @@ class SettingsWindow(QDialog):
         behavior_layout.addWidget(self.btn_scan)
         main_layout.addWidget(behavior_card)
 
+        # ---- Card: File Handling -------------------------------------------
+        handling_card, handling_layout = self._card()
+        handling_layout.addWidget(self._section_title("File Handling"))
+        handling_layout.addWidget(self._section_hint("Safety rules applied before a file is moved."))
+
+        duplicate_row = QHBoxLayout()
+        duplicate_row.setSpacing(10)
+        duplicate_label = self._field_label("Duplicate files")
+        duplicate_label.setFixedWidth(170)
+        self.combo_duplicate = QComboBox()
+        self.combo_duplicate.addItem("Rename the new file (keep both)", "rename")
+        self.combo_duplicate.addItem("Skip the new file", "skip")
+        self.combo_duplicate.addItem("Overwrite the existing file", "overwrite")
+        duplicate_index = self.combo_duplicate.findData(self.config.duplicate_policy)
+        self.combo_duplicate.setCurrentIndex(max(0, duplicate_index))
+        duplicate_row.addWidget(duplicate_label)
+        duplicate_row.addWidget(self.combo_duplicate, 1)
+        handling_layout.addLayout(duplicate_row)
+
+        age_row = QHBoxLayout()
+        age_row.setSpacing(10)
+        age_label = self._field_label("Wait before moving")
+        age_label.setFixedWidth(170)
+        self.spin_age = QSpinBox()
+        self.spin_age.setRange(0, 300)
+        self.spin_age.setSuffix(" seconds")
+        self.spin_age.setValue(self.config.min_file_age_seconds)
+        age_row.addWidget(age_label)
+        age_row.addWidget(self.spin_age)
+        age_row.addStretch()
+        handling_layout.addLayout(age_row)
+
+        self.chk_hidden = QCheckBox("Skip hidden and system files")
+        self.chk_hidden.setChecked(self.config.ignore_hidden)
+        handling_layout.addWidget(self.chk_hidden)
+        handling_layout.addWidget(self._checkbox_hint("Also skips symlinks and files starting with a dot"))
+
+        handling_layout.addWidget(self._field_label("Ignore patterns"))
+        self.txt_ignore_patterns = QLineEdit()
+        self.txt_ignore_patterns.setText(", ".join(self.config.ignore_patterns))
+        self.txt_ignore_patterns.setPlaceholderText("*.tmp, ~$*, desktop.ini")
+        handling_layout.addWidget(self.txt_ignore_patterns)
+        handling_layout.addWidget(self._checkbox_hint("Comma-separated glob patterns matched against file names"))
+        main_layout.addWidget(handling_card)
+
         # ---- Card: Dashboard Link ----------------------------------------
         dashboard_card, dashboard_layout = self._card()
         dashboard_layout.addWidget(self._section_title("FreelanceDashboard Link"))
@@ -284,7 +368,7 @@ class SettingsWindow(QDialog):
         db_row = QHBoxLayout()
         db_row.setSpacing(10)
         self.txt_db_path = QLineEdit()
-        self.txt_db_path.setText(self.dashboard_db_path)
+        self.txt_db_path.setText(self.config.dashboard_db_path)
         self.txt_db_path.setPlaceholderText("Path to freelance.db")
         db_row.addWidget(self.txt_db_path)
         btn_db_browse = QPushButton("Browse")
@@ -341,7 +425,7 @@ class SettingsWindow(QDialog):
             lbl.setFixedWidth(100)
 
             txt = QLineEdit()
-            txt.setText(self.routing_map.get(cat, ""))
+            txt.setText(self.config.routing_map.get(cat, ""))
             txt.setPlaceholderText("Sort locally")
             self.path_inputs[cat] = txt
 
@@ -385,6 +469,11 @@ class SettingsWindow(QDialog):
         lbl = QLabel(text)
         lbl.setObjectName("sectionHint")
         lbl.setWordWrap(True)
+        return lbl
+
+    def _field_label(self, text):
+        lbl = QLabel(text)
+        lbl.setObjectName("fieldLabel")
         return lbl
 
     def _checkbox_hint(self, text):
@@ -461,15 +550,30 @@ class SettingsWindow(QDialog):
             QMessageBox.warning(self, "Couldn't Open Log", f"Could not open the log file automatically.\n\nLocation: {LOG_PATH}\nError: {e}")
 
     def save_and_close(self):
-        self.watch_folders = [self.list_widget.item(i).text() for i in range(self.list_widget.count())]
-        self.routing_map = {
-            cat: txt.text().strip()
-            for cat, txt in self.path_inputs.items()
-            if txt.text().strip()
-        }
-        self.use_chrono = self.chk_chrono.isChecked()
-        self.sort_ext = self.chk_ext.isChecked()
-        self.dashboard_db_path = self.txt_db_path.text().strip()
+        ignore_patterns = [
+            pattern.strip()
+            for pattern in self.txt_ignore_patterns.text().split(",")
+            if pattern.strip()
+        ]
+        self.config = replace(
+            self.config,
+            watch_folders=[
+                self.list_widget.item(i).text()
+                for i in range(self.list_widget.count())
+            ],
+            routing_map={
+                cat: txt.text().strip()
+                for cat, txt in self.path_inputs.items()
+                if txt.text().strip()
+            },
+            use_chronological=self.chk_chrono.isChecked(),
+            sort_by_extension=self.chk_ext.isChecked(),
+            dashboard_db_path=self.txt_db_path.text().strip(),
+            duplicate_policy=self.combo_duplicate.currentData() or "rename",
+            min_file_age_seconds=self.spin_age.value(),
+            ignore_hidden=self.chk_hidden.isChecked(),
+            ignore_patterns=ignore_patterns,
+        )
 
         if startup_manager.is_available():
             if self.chk_startup.isChecked():
@@ -491,33 +595,29 @@ class WatcherThread(QThread):
     # emit from any thread; connect() in the GUI thread handles the marshal.
     file_organized = pyqtSignal(str)
 
-    def __init__(self, watch_folders, use_chronological, routing_map, sort_by_extension, dashboard_db_path=None):
+    def __init__(self, config, history=None):
         super().__init__()
-        self.watch_folders = watch_folders
-        self.use_chronological = use_chronological
-        self.routing_map = routing_map
-        self.sort_by_extension = sort_by_extension
-        self.dashboard_db_path = dashboard_db_path
         self.watcher = BackgroundWatcher(
-            self.watch_folders,
-            self.use_chronological,
-            self.routing_map,
-            self.sort_by_extension,
-            dashboard_db_path=self.dashboard_db_path,
+            config,
+            history=history,
             on_file_organized=self.file_organized.emit,
         )
 
     def run(self):
         self.watcher.start_watching()
 
+    def scan_now(self):
+        self.watcher.wake()
+
     def stop(self):
         self.watcher.stop()
         self.quit()
         self.wait()
 
+
 class StealthOrganizer:
-    def __init__(self):
-        self.app = QApplication(sys.argv)
+    def __init__(self, app=None):
+        self.app = app or QApplication.instance() or QApplication(sys.argv)
         self.app.setApplicationName("FileOrganizerStealth")
         self.app.setApplicationDisplayName("FileOrganizerStealth")
         self.app.setQuitOnLastWindowClosed(False)
@@ -525,122 +625,96 @@ class StealthOrganizer:
         self.app.setWindowIcon(load_icon(ICON_PATH))
 
         self.thread = None
-        self.watch_folders, self.use_chronological, self.routing_map, self.sort_by_extension, self.dashboard_db_path = self.load_config()
+        self.is_paused = False
+        self.config = self.load_config()
+        self.history = MoveHistory(HISTORY_PATH)
         logger.info("FileOrganizerStealth starting up")
 
         self.init_tray()
 
-        if self.watch_folders:
+        if self.config.watch_folders:
             self.start_watching()
         else:
             self.open_settings()
 
     def load_config(self):
-        if not os.path.exists(CONFIG_PATH):
-            return [], True, {}, False, ""
+        return load_app_config(CONFIG_PATH)
 
-        try:
-            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except (OSError, ValueError) as e:
-            logger.warning(f"Could not read config '{CONFIG_PATH}': {e}")
-            return [], True, {}, False, ""
-
-        if not isinstance(data, dict):
-            logger.warning(f"Ignoring config '{CONFIG_PATH}': expected a JSON object")
-            return [], True, {}, False, ""
-
-        watch_folders = data.get("watch_folders", [])
-        if not isinstance(watch_folders, list):
-            watch_folders = []
-        if not watch_folders and isinstance(data.get("target_folder"), str):
-            watch_folders = [data["target_folder"]]
-        watch_folders = [
-            folder.strip() for folder in watch_folders
-            if isinstance(folder, str) and folder.strip()
-        ]
-
-        routing_map = data.get("routing_map", {})
-        if not isinstance(routing_map, dict):
-            routing_map = {}
-        else:
-            routing_map = {
-                category: path.strip()
-                for category, path in routing_map.items()
-                if isinstance(category, str) and isinstance(path, str) and path.strip()
-            }
-
-        dashboard_db_path = data.get("dashboard_db_path", "")
-        if not isinstance(dashboard_db_path, str):
-            dashboard_db_path = ""
-
-        return (
-            watch_folders,
-            bool(data.get("use_chronological", True)),
-            routing_map,
-            bool(data.get("sort_by_extension", False)),
-            dashboard_db_path,
-        )
-
-    def save_config(self, folders, chrono, routing_map, sort_ext, dashboard_db_path=""):
-        tmp_path = f"{CONFIG_PATH}.tmp"
-        try:
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump({
-                    "watch_folders": folders,
-                    "use_chronological": chrono,
-                    "routing_map": routing_map,
-                    "sort_by_extension": sort_ext,
-                    "dashboard_db_path": dashboard_db_path
-                }, f, indent=4, ensure_ascii=False)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_path, CONFIG_PATH)
-        finally:
-            if os.path.exists(tmp_path):
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
+    def save_config(self, config):
+        save_app_config(CONFIG_PATH, config)
 
     def init_tray(self):
         self.tray = QSystemTrayIcon()
         self.tray.setIcon(load_icon(TRAY_ICON_PATH, ICON_PATH))
 
         self.menu = QMenu()
+        self.status_action = QAction("Idle")
+        self.status_action.setEnabled(False)
+        self.menu.addAction(self.status_action)
+        self.menu.addSeparator()
+
+        self.pause_action = QAction("Pause Watching")
+        self.pause_action.triggered.connect(self.toggle_pause)
+        self.menu.addAction(self.pause_action)
+
+        self.scan_action = QAction("Scan Now")
+        self.scan_action.triggered.connect(self.scan_now)
+        self.menu.addAction(self.scan_action)
+        self.menu.addSeparator()
+
+        self.history_action = QAction("Move History...")
+        self.history_action.triggered.connect(self.open_history)
+        self.menu.addAction(self.history_action)
+
         self.settings_action = QAction("Settings")
         self.settings_action.triggered.connect(self.open_settings)
         self.menu.addAction(self.settings_action)
+
+        self.logs_action = QAction("Open Logs")
+        self.logs_action.triggered.connect(self.open_logs)
+        self.menu.addAction(self.logs_action)
         self.menu.addSeparator()
+
         self.quit_action = QAction("Quit Organizer")
         self.quit_action.triggered.connect(self.quit_app)
         self.menu.addAction(self.quit_action)
 
         self.tray.setContextMenu(self.menu)
-
-        if self.watch_folders:
-            self.tray.setToolTip(f"FileOrganizerStealth Active\nWatching {len(self.watch_folders)} folder(s)")
-        else:
-            self.tray.setToolTip("FileOrganizerStealth (Idle)")
+        self.update_tray_state()
         self.tray.show()
 
+    def update_tray_state(self):
+        folder_count = len(self.config.watch_folders)
+
+        if folder_count and not self.is_paused:
+            noun = "folder" if folder_count == 1 else "folders"
+            self.status_action.setText(f"Watching {folder_count} {noun}")
+            self.tray.setToolTip(
+                f"FileOrganizerStealth Active\nWatching {folder_count} {noun}"
+            )
+            self.pause_action.setText("Pause Watching")
+            self.pause_action.setEnabled(True)
+            self.scan_action.setEnabled(True)
+        elif folder_count and self.is_paused:
+            self.status_action.setText("Paused")
+            self.tray.setToolTip("FileOrganizerStealth (Paused)")
+            self.pause_action.setText("Resume Watching")
+            self.pause_action.setEnabled(True)
+            self.scan_action.setEnabled(False)
+        else:
+            self.status_action.setText("Idle - no watched folders")
+            self.tray.setToolTip("FileOrganizerStealth (Idle)")
+            self.pause_action.setText("Pause Watching")
+            self.pause_action.setEnabled(False)
+            self.scan_action.setEnabled(False)
+
     def open_settings(self):
-        dialog = SettingsWindow(self.watch_folders, self.use_chronological, self.routing_map, self.sort_by_extension, self.dashboard_db_path)
+        dialog = SettingsWindow(self.config, self)
         if dialog.exec():
-            self.watch_folders = dialog.watch_folders
-            self.use_chronological = dialog.use_chrono
-            self.routing_map = dialog.routing_map
-            self.sort_by_extension = dialog.sort_ext
-            self.dashboard_db_path = dialog.dashboard_db_path
+            self.config = dialog.config
 
             try:
-                self.save_config(
-                    self.watch_folders,
-                    self.use_chronological,
-                    self.routing_map,
-                    self.sort_by_extension,
-                    self.dashboard_db_path,
-                )
+                self.save_config(self.config)
             except (OSError, TypeError, ValueError) as e:
                 logger.error(f"Failed to save config '{CONFIG_PATH}': {e}")
                 QMessageBox.warning(
@@ -652,36 +726,127 @@ class StealthOrganizer:
             self.start_watching()
 
     def start_watching(self):
-        if self.thread and self.thread.isRunning():
+        if self.thread:
             self.thread.stop()
         self.thread = None
+        self.is_paused = False
 
-        if not self.watch_folders:
-            self.tray.setToolTip("FileOrganizerStealth (Idle)")
+        if not self.config.watch_folders:
+            self.update_tray_state()
             return
 
-        self.thread = WatcherThread(
-            self.watch_folders,
-            self.use_chronological,
-            self.routing_map,
-            self.sort_by_extension,
-            dashboard_db_path=self.dashboard_db_path,
-        )
+        self.thread = WatcherThread(self.config, self.history)
         self.thread.file_organized.connect(self.show_organize_alert)
         self.thread.start()
-        self.tray.setToolTip(f"FileOrganizerStealth Active\nWatching {len(self.watch_folders)} folder(s)")
-        self.tray.showMessage("FileOrganizerStealth Active", f"Silently organizing {len(self.watch_folders)} folder(s)", QSystemTrayIcon.MessageIcon.Information, 2000)
+        self.update_tray_state()
+
+        count = len(self.config.watch_folders)
+        noun = "folder" if count == 1 else "folders"
+        self.tray.showMessage(
+            "FileOrganizerStealth Active",
+            f"Silently organizing {count} {noun}",
+            QSystemTrayIcon.MessageIcon.Information,
+            2000,
+        )
+
+    def toggle_pause(self):
+        if self.is_paused:
+            self.resume_watching()
+        else:
+            self.pause_watching()
+
+    def pause_watching(self):
+        if not self.config.watch_folders:
+            return
+        if self.thread:
+            self.thread.stop()
+        self.thread = None
+        self.is_paused = True
+        self.update_tray_state()
+        self.tray.showMessage(
+            "FileOrganizerStealth",
+            "Watching paused. Files will stay where they are.",
+            QSystemTrayIcon.MessageIcon.Information,
+            2000,
+        )
+
+    def resume_watching(self):
+        if not self.is_paused:
+            return
+        self.is_paused = False
+        self.start_watching()
+
+    def scan_now(self):
+        if self.thread and self.thread.isRunning():
+            self.thread.scan_now()
+            self.tray.showMessage(
+                "FileOrganizerStealth",
+                "Scanning watched folders now.",
+                QSystemTrayIcon.MessageIcon.Information,
+                1500,
+            )
+
+    def open_history(self):
+        HistoryDialog(self.history, self).exec()
+
+    def open_logs(self):
+        if not os.path.exists(LOG_PATH):
+            self.tray.showMessage(
+                "FileOrganizerStealth",
+                "No log entries have been written yet.",
+                QSystemTrayIcon.MessageIcon.Information,
+                2000,
+            )
+            return
+        try:
+            os.startfile(LOG_PATH)
+        except OSError as e:
+            self.tray.showMessage(
+                "FileOrganizerStealth",
+                f"Could not open the log file:\n{e}",
+                QSystemTrayIcon.MessageIcon.Warning,
+                3000,
+            )
 
     def show_organize_alert(self, message):
-        self.tray.showMessage("Stealth Organizer", f"Organized: {message}", QSystemTrayIcon.MessageIcon.Information, 3000)
+        self.tray.showMessage(
+            "Stealth Organizer",
+            f"Organized: {message}",
+            QSystemTrayIcon.MessageIcon.Information,
+            3000,
+        )
 
     def quit_app(self):
         logger.info("FileOrganizerStealth shutting down")
-        if self.thread and self.thread.isRunning():
+        if self.thread:
             self.thread.stop()
+        self.thread = None
         self.tray.hide()
         self.app.quit()
 
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName("FileOrganizerStealth")
+    app.setApplicationDisplayName("FileOrganizerStealth")
+    app.setQuitOnLastWindowClosed(False)
+    app.setWindowIcon(load_icon(ICON_PATH))
+
+    lock = QLockFile(instance_lock_path())
+    if not lock.tryLock(100):
+        QMessageBox.information(
+            None,
+            "FileOrganizerStealth",
+            "FileOrganizerStealth is already running.",
+        )
+        return 1
+
+    try:
+        StealthOrganizer(app)
+        return app.exec()
+    finally:
+        lock.unlock()
+
+
 if __name__ == "__main__":
-    organizer = StealthOrganizer()
-    sys.exit(organizer.app.exec())
+    sys.exit(main())
