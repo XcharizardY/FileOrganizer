@@ -1,13 +1,4 @@
-import pytest
-from PyQt6.QtWidgets import QApplication
-
 import main
-
-
-@pytest.fixture(scope="module")
-def app():
-    application = QApplication.instance() or QApplication([])
-    yield application
 
 
 def test_settings_window_builds(app):
@@ -22,6 +13,7 @@ def test_settings_window_builds(app):
         assert dialog.windowTitle().startswith("FileOrganizerStealth")
         assert set(dialog.path_inputs) == set(main.CATEGORIES_LIST)
         assert dialog.txt_db_path.text() == ""
+        assert not dialog.windowIcon().isNull()
         # Hint labels must be styled as labels, not checkboxes.
         assert "QLabel#checkboxHint" in dialog.styleSheet()
     finally:

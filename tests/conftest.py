@@ -5,6 +5,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+import pytest
+
 SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SRC_DIR))
 
@@ -17,3 +19,11 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import logger_setup  # noqa: E402
 
 logger_setup.LOG_PATH = str(Path(tempfile.gettempdir()) / "fileorganizer_stealth_pytest.log")
+
+
+@pytest.fixture(scope="session")
+def app():
+    from PyQt6.QtWidgets import QApplication
+
+    application = QApplication.instance() or QApplication([])
+    yield application

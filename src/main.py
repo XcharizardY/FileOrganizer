@@ -19,13 +19,23 @@ logger = get_logger()
 SRC_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(SRC_DIR)
 CONFIG_PATH = os.path.join(PROJECT_ROOT, "config.json")
-ICON_PATH = os.path.join(PROJECT_ROOT, "assets", "tray_icon.svg")
+ICON_PATH = os.path.join(PROJECT_ROOT, "assets", "FileOrganizerStealth.png")
+TRAY_ICON_PATH = os.path.join(PROJECT_ROOT, "assets", "tray_icon.png")
 MAIN_PY_PATH = os.path.join(SRC_DIR, "main.py")
 
 CATEGORIES_LIST = [
     "Images", "Documents", "Spreadsheets", "Presentations",
     "Code", "Archives", "Videos", "Audio", "Executables", "Fonts", "Others"
 ]
+
+
+def load_icon(*paths):
+    """Return the first icon that exists, or an empty QIcon."""
+    for path in paths:
+        if os.path.exists(path):
+            return QIcon(path)
+    return QIcon()
+
 
 class ScanResultsDialog(QDialog):
     def __init__(self, matches, parent=None):
@@ -116,7 +126,7 @@ class SettingsWindow(QDialog):
         super().__init__(parent)
         self.setWindowTitle("FileOrganizerStealth - Settings")
 
-        self.setWindowIcon(QIcon(ICON_PATH))
+        self.setWindowIcon(load_icon(ICON_PATH))
         self.setFixedSize(660, 760)
 
         self.setStyleSheet("""
@@ -508,9 +518,11 @@ class WatcherThread(QThread):
 class StealthOrganizer:
     def __init__(self):
         self.app = QApplication(sys.argv)
+        self.app.setApplicationName("FileOrganizerStealth")
+        self.app.setApplicationDisplayName("FileOrganizerStealth")
         self.app.setQuitOnLastWindowClosed(False)
 
-        self.app.setWindowIcon(QIcon(ICON_PATH))
+        self.app.setWindowIcon(load_icon(ICON_PATH))
 
         self.thread = None
         self.watch_folders, self.use_chronological, self.routing_map, self.sort_by_extension, self.dashboard_db_path = self.load_config()
@@ -593,8 +605,7 @@ class StealthOrganizer:
 
     def init_tray(self):
         self.tray = QSystemTrayIcon()
-        if os.path.exists(ICON_PATH):
-            self.tray.setIcon(QIcon(ICON_PATH))
+        self.tray.setIcon(load_icon(TRAY_ICON_PATH, ICON_PATH))
 
         self.menu = QMenu()
         self.settings_action = QAction("Settings")
