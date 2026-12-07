@@ -17,9 +17,11 @@ Unlike standard file managers, FileOrganizerStealth runs invisibly in the system
 * Built-in collision handling with configurable duplicate policy: rename the new file, skip it, or overwrite the existing one
 * Safety rules for ignore patterns, hidden/system files, symlinks, and app-owned files (`config.json`, logs, history)
 * Configurable settle window (10 seconds by default) so files are not moved while they are still being written
-* Move history with one-click undo from the tray, stored locally in `history.db`
+* Move history with one-click undo from the tray, stored locally in `%APPDATA%\FileOrganizerStealth\history.db`
 * Tray controls for pause/resume, Scan Now, move history, settings, and logs
 * Single-instance guard so two copies cannot watch and move the same folders
+* Portable user data: config, history, and logs live in `%APPDATA%\FileOrganizerStealth`, not the install folder
+* Packaged Windows build with PyInstaller and an optional Inno Setup installer
 * Skips files that are still actively downloading, even ones that write directly to their final extension instead of a `.part`/`.crdownload` staging name
 * Optional launch at Windows login, registered silently via the registry (no console window)
 * Rotating log file (`stealth_organizer.log`) with a one-click "View Logs" button, since a tray app has no visible console
@@ -52,6 +54,35 @@ pythonw src/main.py
 
 This is also exactly what happens automatically if you enable **Launch automatically when Windows starts** in Settings.
 
+On first run, any existing project-root `config.json`, `history.db`, and `stealth_organizer.log` are copied into `%APPDATA%\FileOrganizerStealth`. The originals are left in place.
+
+---
+
+## Build the Windows App
+
+Development runs use `python src/main.py`; the packaged build does not require Python on the target machine.
+
+```powershell
+pip install -r requirements-dev.txt
+powershell -ExecutionPolicy Bypass -File packaging\build.ps1
+```
+
+The executable is written to `dist\FileOrganizerStealth\FileOrganizerStealth.exe`.
+
+To compile the installer, install [Inno Setup 6](https://jrsoftware.org/isinfo.php), then run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\build.ps1 -Installer
+```
+
+The installer is written to `dist\installer\FileOrganizerStealth-Setup.exe`. It installs per user under `%LOCALAPPDATA%\Programs\FileOrganizerStealth`. If you enable launch-at-login from Settings, the registry entry points at the packaged executable rather than `main.py`.
+
+The build uses `assets\FileOrganizerStealth.ico` for the executable and installer. Regenerate the tray/ICO assets from the master PNG with:
+
+```powershell
+python packaging\generate_icons.py
+```
+
 ---
 
 ## Running Tests
@@ -59,7 +90,7 @@ This is also exactly what happens automatically if you enable **Launch automatic
 The test suite covers the sorting engine and safety rules, move history/undo, dashboard bridge, config handling, and headless GUI/tray smoke tests:
 
 ```bash
-pip install pytest
+pip install -r requirements-dev.txt
 python -m pytest
 ```
 
@@ -67,7 +98,7 @@ python -m pytest
 
 ## Config Format
 
-The app saves your routing preferences in a `config.json` file in the root directory. Settings update automatically when using the UI, but you can also edit this file directly:
+The app saves your routing preferences in `%APPDATA%\FileOrganizerStealth\config.json`. Settings update automatically when using the UI, but you can also edit this file directly:
 
 ```json
 {
@@ -139,11 +170,11 @@ Leave the field blank to run fully standalone.
 
 ## Logging
 
-All lifecycle events, file moves, skips, and errors are written to `stealth_organizer.log` in the project root, since the tray app has no visible console to print to. The log rotates automatically at 2MB (keeping 3 backups) so it won't grow unbounded.
+All lifecycle events, file moves, skips, and errors are written to `%APPDATA%\FileOrganizerStealth\stealth_organizer.log`, since the tray app has no visible console to print to. The log rotates automatically at 2MB (keeping 3 backups) so it won't grow unbounded.
 
-Move history is kept separately in `history.db` (latest 1,000 moves) so **Move History → Undo Selected** works even when the dashboard link is disabled.
+Move history is kept separately in `%APPDATA%\FileOrganizerStealth\history.db` (latest 1,000 moves) so **Move History → Undo Selected** works even when the dashboard link is disabled.
 
-Open the log directly via **Settings → Startup & Diagnostics → View Logs**, or from the file itself.
+Open the log directly via **Settings → Startup & Diagnostics → View Logs**, or from the file itself. Uninstalling the app does not delete your config or history.
 
 ---
 
@@ -166,8 +197,9 @@ Open the log directly via **Settings → Startup & Diagnostics → View Logs**, 
 
 ## Requirements
 
-* Python 3.9+
+* Python 3.9+ for development
 * Windows (the tray integration, startup registration via the registry, and log-file opening are all Windows-specific)
 * PyQt6
+* PyInstaller and Inno Setup 6 only for building the packaged app
 
 See `requirements.txt` for the exact pinned dependency. Everything else the app uses (`sqlite3`, `winreg`, `logging`, `threading`) is part of the Python standard library — no extra installs needed for logging, startup registration, or the dashboard bridge.

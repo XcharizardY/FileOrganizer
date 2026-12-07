@@ -1,0 +1,5 @@
+-r requirements.txt
+pyinstaller>=6.10
+pytest>=8
+ruff>=0.6
+Pillow>=10
