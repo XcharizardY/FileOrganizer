@@ -1,0 +1,91 @@
+"""Filesystem locations for FileOrganizerStealth.
+
+Bundled assets stay with the application, while user data (config, move
+history, and logs) lives in %APPDATA%\\FileOrganizerStealth. Keeping user
+data out of the install directory means the app works when installed under
+Program Files, survives project-folder moves, and can be upgraded without
+overwriting settings.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+from pathlib import Path
+
+APP_NAME = "FileOrganizerStealth"
+LEGACY_DATA_FILES = ("config.json", "history.db", "history.db-wal", "history.db-shm")
+
+
+def project_root() -> Path:
+    return Path(__file__).resolve().parents[1]
+
+
+def bundle_root() -> Path:
+    """Return the directory that holds assets, including in a frozen build."""
+    if getattr(sys, "frozen", False):
+        return Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
+    return project_root()
+
+
+def app_data_dir() -> Path:
+    base = os.environ.get("APPDATA") or os.environ.get("LOCALAPPDATA")
+    if not base:
+        base = str(Path.home() / "AppData" / "Roaming")
+    return Path(base) / APP_NAME
+
+
+def ensure_app_data_dir() -> Path:
+    path = app_data_dir()
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def config_path() -> Path:
+    return app_data_dir() / "config.json"
+
+
+def history_path() -> Path:
+    return app_data_dir() / "history.db"
+
+
+def log_path() -> Path:
+    return app_data_dir() / "stealth_organizer.log"
+
+
+def resource_path(relative_path: str) -> str:
+    return str(bundle_root() / relative_path)
+
+
+def migrate_file(source: str | os.PathLike, destination: str | os.PathLike) -> bool:
+    """Copy a legacy file once, without overwriting newer app data."""
+    source_path = Path(source)
+    destination_path = Path(destination)
+    if not source_path.is_file() or destination_path.exists():
+        return False
+
+    destination_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source_path, destination_path)
+    return True
+
+
+def migrate_legacy_data(legacy_root: str | os.PathLike | None = None) -> list[str]:
+    """Copy project-root config/history files into the app data directory.
+
+    Returns the names of the files that were migrated. The originals are
+    left untouched so a user can inspect or remove them manually.
+    """
+    root = Path(legacy_root) if legacy_root is not None else project_root()
+    migrated: list[str] = []
+
+    for name in ("config.json", "history.db"):
+        if migrate_file(root / name, app_data_dir() / name):
+            migrated.append(name)
+
+    if "history.db" in migrated:
+        for name in ("history.db-wal", "history.db-shm"):
+            if migrate_file(root / name, app_data_dir() / name):
+                migrated.append(name)
+
+    return migrated

@@ -29,14 +29,25 @@ def is_available() -> bool:
     return _WINREG_AVAILABLE
 
 
+def launch_target(main_py_path: str) -> str:
+    """Return the executable or script the Run key should launch."""
+    if getattr(sys, "frozen", False):
+        return sys.executable
+    return main_py_path
+
+
 def _launch_command(main_py_path: str) -> str:
     """Builds the command line the Run key will execute.
 
-    Prefers pythonw.exe (no console window) over sys.executable, since
+    Packaged builds point straight at the .exe. Development runs prefer
+    pythonw.exe (no console window) over sys.executable, since
     sys.executable is python.exe (a visible console) when the app was
-    launched via `python src/main.py` during development. If pythonw.exe
-    isn't found alongside it, falls back to whatever launched this process.
+    launched via `python src/main.py`. If pythonw.exe isn't found alongside
+    it, falls back to whatever launched this process.
     """
+    if main_py_path.lower().endswith(".exe"):
+        return f'"{main_py_path}"'
+
     python_exe = sys.executable
     pythonw_exe = os.path.join(os.path.dirname(python_exe), "pythonw.exe")
     exe_to_use = pythonw_exe if os.path.exists(pythonw_exe) else python_exe

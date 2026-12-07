@@ -9,10 +9,14 @@ that every module imports and writes to instead.
 import logging
 import os
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+from app_paths import log_path, migrate_file
 
 SRC_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(SRC_DIR)
-LOG_PATH = os.path.join(PROJECT_ROOT, "stealth_organizer.log")
+DEFAULT_LOG_PATH = str(log_path())
+LOG_PATH = DEFAULT_LOG_PATH
 
 _logger = None
 
@@ -32,6 +36,18 @@ def get_logger() -> logging.Logger:
     logger.setLevel(logging.INFO)
 
     if not logger.handlers:
+        # Copy an existing project-root log into AppData the first time the
+        # packaged app runs. Tests override LOG_PATH, so they skip this.
+        if LOG_PATH == DEFAULT_LOG_PATH:
+            try:
+                migrate_file(
+                    os.path.join(PROJECT_ROOT, "stealth_organizer.log"),
+                    LOG_PATH,
+                )
+            except OSError:
+                pass
+
+        Path(LOG_PATH).parent.mkdir(parents=True, exist_ok=True)
         # 2MB x 3 backups keeps this from growing unbounded on a machine
         # that stays logged in for weeks, while still holding plenty of
         # history for debugging a "why didn't this file move" report.

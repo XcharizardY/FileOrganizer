@@ -28,6 +28,12 @@ from PyQt6.QtWidgets import (
 )
 
 import startup_manager
+from app_paths import (
+    config_path,
+    history_path,
+    migrate_legacy_data,
+    resource_path,
+)
 from background_watcher import BackgroundWatcher
 from config_store import load_config as load_app_config
 from config_store import save_config as save_app_config
@@ -39,11 +45,12 @@ logger = get_logger()
 
 SRC_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(SRC_DIR)
-CONFIG_PATH = os.path.join(PROJECT_ROOT, "config.json")
-HISTORY_PATH = os.path.join(PROJECT_ROOT, "history.db")
-ICON_PATH = os.path.join(PROJECT_ROOT, "assets", "FileOrganizerStealth.png")
-TRAY_ICON_PATH = os.path.join(PROJECT_ROOT, "assets", "tray_icon.png")
+CONFIG_PATH = str(config_path())
+HISTORY_PATH = str(history_path())
+ICON_PATH = resource_path("assets/FileOrganizerStealth.png")
+TRAY_ICON_PATH = resource_path("assets/tray_icon.png")
 MAIN_PY_PATH = os.path.join(SRC_DIR, "main.py")
+STARTUP_TARGET = startup_manager.launch_target(MAIN_PY_PATH)
 
 CATEGORIES_LIST = [
     "Images", "Documents", "Spreadsheets", "Presentations",
@@ -546,7 +553,7 @@ class SettingsWindow(QDialog):
             return
         try:
             os.startfile(LOG_PATH)
-        except Exception as e:
+        except OSError as e:
             QMessageBox.warning(self, "Couldn't Open Log", f"Could not open the log file automatically.\n\nLocation: {LOG_PATH}\nError: {e}")
 
     def save_and_close(self):
@@ -577,7 +584,7 @@ class SettingsWindow(QDialog):
 
         if startup_manager.is_available():
             if self.chk_startup.isChecked():
-                if not startup_manager.enable_startup(MAIN_PY_PATH):
+                if not startup_manager.enable_startup(STARTUP_TARGET):
                     logger.warning("Failed to enable startup registry entry")
                     QMessageBox.warning(self, "Startup Failed", "Could not update the Windows registry to enable auto-start. Check your permissions.")
                     self.chk_startup.setChecked(False)
@@ -826,6 +833,14 @@ class StealthOrganizer:
 
 
 def main():
+    try:
+        migrated = migrate_legacy_data(PROJECT_ROOT)
+    except OSError as e:
+        logger.warning(f"Could not migrate legacy project data: {e}")
+    else:
+        if migrated:
+            logger.info(f"Migrated legacy files to AppData: {', '.join(migrated)}")
+
     app = QApplication(sys.argv)
     app.setApplicationName("FileOrganizerStealth")
     app.setApplicationDisplayName("FileOrganizerStealth")
