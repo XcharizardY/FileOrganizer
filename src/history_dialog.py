@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, QUrl
@@ -18,18 +19,39 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 
+from logger_setup import get_logger
+
 STATUS_LABELS = {
     "MOVED": "Moved",
     "UNDONE": "Undone",
     "MISSING": "Missing",
+    "CHANGED": "Changed",
 }
+UNDOABLE_STATUSES = {"MOVED", "MISSING", "CHANGED"}
+
+logger = get_logger()
+
+
+def _local_time(value) -> str:
+    text = str(value or "")
+    if not text:
+        return ""
+    try:
+        parsed = datetime.datetime.fromisoformat(text)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=datetime.UTC)
+        return parsed.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return text
 
 
 class HistoryDialog(QDialog):
-    def __init__(self, history, parent=None):
+    def __init__(self, history, parent=None, on_undone=None):
         super().__init__(parent)
         self.history = history
+        self.on_undone = on_undone
         self.records = {}
+        self.limit = 200
 
         self.setWindowTitle("FileOrganizerStealth - Move History")
         self.setMinimumSize(820, 460)
@@ -84,7 +106,7 @@ class HistoryDialog(QDialog):
 
         header = QLabel("Move History")
         header.setObjectName("dialogHeader")
-        subtitle = QLabel("Undo restores the file to its original folder when that path is still free.")
+        subtitle = QLabel("Undo restores a file when the original path is free. Missing or changed files can be retried after you fix the cause.")
         subtitle.setObjectName("dialogSubheader")
         layout.addWidget(header)
         layout.addWidget(subtitle)
@@ -112,12 +134,23 @@ class HistoryDialog(QDialog):
         layout.addWidget(self.table, stretch=1)
 
         button_row = QHBoxLayout()
-        button_row.setSpacing(10)
+        button_row.setSpacing(8)
         self.btn_undo = QPushButton("Undo Selected")
         self.btn_undo.clicked.connect(self.undo_selected)
+        self.btn_undo_all = QPushButton("Undo All Listed")
+        self.btn_undo_all.clicked.connect(self.undo_all_listed)
+        self.btn_allow = QPushButton("Allow Re-sorting")
+        self.btn_allow.setObjectName("secondaryBtn")
+        self.btn_allow.clicked.connect(self.allow_resorting)
+        self.btn_allow_all = QPushButton("Re-enable All Skipped")
+        self.btn_allow_all.setObjectName("secondaryBtn")
+        self.btn_allow_all.clicked.connect(self.allow_all_resorting)
         self.btn_open = QPushButton("Open Destination")
         self.btn_open.setObjectName("secondaryBtn")
         self.btn_open.clicked.connect(self.open_selected_destination)
+        self.btn_more = QPushButton("Show Older")
+        self.btn_more.setObjectName("secondaryBtn")
+        self.btn_more.clicked.connect(self.show_older)
         self.btn_refresh = QPushButton("Refresh")
         self.btn_refresh.setObjectName("secondaryBtn")
         self.btn_refresh.clicked.connect(self.refresh)
@@ -126,8 +159,12 @@ class HistoryDialog(QDialog):
         self.btn_close.clicked.connect(self.reject)
 
         button_row.addWidget(self.btn_undo)
+        button_row.addWidget(self.btn_undo_all)
+        button_row.addWidget(self.btn_allow)
+        button_row.addWidget(self.btn_allow_all)
         button_row.addWidget(self.btn_open)
         button_row.addStretch()
+        button_row.addWidget(self.btn_more)
         button_row.addWidget(self.btn_refresh)
         button_row.addWidget(self.btn_close)
         layout.addLayout(button_row)
@@ -135,14 +172,14 @@ class HistoryDialog(QDialog):
         self.refresh()
 
     def refresh(self):
-        records = self.history.recent(500)
+        records = self.history.recent(self.limit)
         self.records = {record["id"]: record for record in records}
         self.table.setRowCount(len(records))
 
         for row_index, record in enumerate(records):
             status = STATUS_LABELS.get(record.get("status", ""), record.get("status", ""))
             values = (
-                record.get("moved_at", ""),
+                _local_time(record.get("moved_at", "")),
                 record.get("file_name", ""),
                 record.get("base_category", ""),
                 record.get("dest_path", ""),
@@ -157,7 +194,14 @@ class HistoryDialog(QDialog):
                 self.table.setItem(row_index, column, item)
 
         self.table.resizeRowsToContents()
+        self.btn_more.setEnabled(
+            self.history.count() > len(records)
+        )
         self._update_buttons()
+
+    def show_older(self):
+        self.limit = min(1000, self.limit + 200)
+        self.refresh()
 
     def _selected_record(self):
         selected = self.table.selectionModel().selectedRows()
@@ -170,8 +214,11 @@ class HistoryDialog(QDialog):
 
     def _update_buttons(self):
         record = self._selected_record()
-        can_undo = bool(record and record.get("status") == "MOVED")
+        can_undo = bool(record and record.get("status") in UNDOABLE_STATUSES)
         self.btn_undo.setEnabled(can_undo)
+        self.btn_allow.setEnabled(
+            bool(record and record.get("status") == "UNDONE")
+        )
         destination_text = record.get("dest_path") if record else ""
         self.btn_open.setEnabled(
             bool(destination_text and Path(destination_text).parent.exists())
@@ -183,8 +230,86 @@ class HistoryDialog(QDialog):
             QMessageBox.information(self, "Undo Move", "Select a move to undo.")
             return
 
-        _success, message = self.history.undo(record["id"])
+        success, message = self.history.undo(record["id"])
+        if not success and "changed" in message.lower():
+            answer = QMessageBox.question(
+                self,
+                "File Changed",
+                "The destination file changed after it was moved.\n\n"
+                "Restore it anyway? This replaces the current destination "
+                "file with the changed version at the original location.",
+            )
+            if answer == QMessageBox.StandardButton.Yes:
+                success, message = self.history.undo(record["id"], force=True)
+
+        if success and self.on_undone:
+            try:
+                self.on_undone(record)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"Post-undo callback failed: {e}")
         QMessageBox.information(self, "Undo Move", message)
+        self.refresh()
+
+    def undo_all_listed(self):
+        candidates = [
+            record
+            for record in self.records.values()
+            if record.get("status") in UNDOABLE_STATUSES
+        ]
+        if not candidates:
+            QMessageBox.information(
+                self, "Undo Moves", "There are no listed moves to undo."
+            )
+            return
+        answer = QMessageBox.question(
+            self,
+            "Undo All Listed",
+            f"Undo {len(candidates)} listed move(s)?\n\n"
+            "Files that changed since they were moved are skipped when the "
+            "undo cannot be verified.",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+
+        restored = 0
+        failed = 0
+        for record in candidates:
+            success, _message = self.history.undo(record["id"])
+            if success:
+                restored += 1
+                if self.on_undone:
+                    try:
+                        self.on_undone(record)
+                    except Exception as e:  # noqa: BLE001
+                        logger.warning(f"Post-undo callback failed: {e}")
+            else:
+                failed += 1
+        QMessageBox.information(
+            self,
+            "Undo Moves",
+            f"Restored {restored} file(s). {failed} could not be restored.",
+        )
+        self.refresh()
+
+    def allow_resorting(self):
+        record = self._selected_record()
+        if not record or record.get("status") != "UNDONE":
+            return
+        self.history.clear_exclusion(record.get("source_path", ""))
+        QMessageBox.information(
+            self,
+            "Allow Re-sorting",
+            "The restored file may be organized again on the next scan.",
+        )
+        self.refresh()
+
+    def allow_all_resorting(self):
+        count = self.history.clear_all_exclusions()
+        QMessageBox.information(
+            self,
+            "Re-enable Skipped Files",
+            f"{count} skipped file(s) may be organized again on the next scan.",
+        )
         self.refresh()
 
     def open_selected_destination(self):

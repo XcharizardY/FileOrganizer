@@ -1,10 +1,14 @@
+import contextlib
+import ctypes
+import faulthandler
 import os
 import sys
 import tempfile
+import threading
 from dataclasses import replace
 from pathlib import Path
 
-from PyQt6.QtCore import QLockFile, QThread, pyqtSignal
+from PyQt6.QtCore import QLockFile, QStandardPaths, Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QAction, QIcon
 from PyQt6.QtWidgets import (
     QApplication,
@@ -28,6 +32,7 @@ from PyQt6.QtWidgets import (
 )
 
 import startup_manager
+from ai_sorter import sort_folder
 from app_paths import (
     config_path,
     history_path,
@@ -35,8 +40,16 @@ from app_paths import (
     resource_path,
 )
 from background_watcher import BackgroundWatcher
+from config_store import consume_load_warning
 from config_store import load_config as load_app_config
 from config_store import save_config as save_app_config
+from dashboard_bridge import DashboardBridge
+from destination_safety import (
+    filter_routing_map,
+    normalize_path,
+    validate_destination,
+    validate_watch_folder,
+)
 from history import MoveHistory
 from history_dialog import HistoryDialog
 from logger_setup import LOG_PATH, get_logger
@@ -51,6 +64,103 @@ ICON_PATH = resource_path("assets/FileOrganizerStealth.png")
 TRAY_ICON_PATH = resource_path("assets/tray_icon.png")
 MAIN_PY_PATH = os.path.join(SRC_DIR, "main.py")
 STARTUP_TARGET = startup_manager.launch_target(MAIN_PY_PATH)
+MUTEX_NAME = "FileOrganizerStealthSingleInstance"
+
+_mutex_handle = None
+_faulthandler_stream = None
+
+
+class _WheelGuard:
+    """Let a combo/spin box change only after it has been clicked.
+
+    Scrolling over an unfocused control used to silently change the duplicate
+    policy (including to Overwrite), which became permanent on Save.
+    """
+
+    def _init_wheel_guard(self):
+        self._wheel_enabled = False
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def mousePressEvent(self, event):
+        self._wheel_enabled = True
+        super().mousePressEvent(event)
+
+    def focusOutEvent(self, event):
+        self._wheel_enabled = False
+        super().focusOutEvent(event)
+
+    def wheelEvent(self, event):
+        if self._wheel_enabled:
+            super().wheelEvent(event)
+        else:
+            event.ignore()
+
+
+class WheelSafeComboBox(_WheelGuard, QComboBox):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._init_wheel_guard()
+
+
+class WheelSafeSpinBox(_WheelGuard, QSpinBox):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._init_wheel_guard()
+
+
+def install_exception_hooks():
+    """Log unhandled GUI/thread exceptions and low-level crashes."""
+    global _faulthandler_stream
+    if _faulthandler_stream is None:
+        _faulthandler_stream = open(LOG_PATH, "a", encoding="utf-8")  # noqa: SIM115
+        faulthandler.enable(file=_faulthandler_stream, all_threads=True)
+
+    def handle_exception(exc_type, exc_value, traceback):
+        logger.critical(
+            "Unhandled exception",
+            exc_info=(exc_type, exc_value, traceback),
+        )
+
+    def handle_thread_exception(args):
+        logger.critical(
+            "Unhandled exception in thread %s",
+            args.thread.name if args.thread else "<unknown>",
+            exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+        )
+
+    sys.excepthook = handle_exception
+    threading.excepthook = handle_thread_exception
+
+
+def _kernel32():
+    """Return a kernel32 handle with correct 64-bit HANDLE signatures."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_bool,
+        ctypes.c_wchar_p,
+    ]
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_bool
+    return kernel32
+
+
+def acquire_instance_mutex():
+    """Create the named mutex the Inno Setup installer uses as AppMutex."""
+    global _mutex_handle
+    if os.name != "nt" or _mutex_handle is not None:
+        return True
+    kernel32 = _kernel32()
+    handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+    if not handle:
+        return True
+    ERROR_ALREADY_EXISTS = 183
+    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+        kernel32.CloseHandle(handle)
+        return False
+    _mutex_handle = handle
+    return True
 
 CATEGORIES_LIST = [
     "Images", "Documents", "Spreadsheets", "Presentations",
@@ -161,10 +271,101 @@ class ScanResultsDialog(QDialog):
         self.selected_results = {cat: path for cat, (chk, path) in self.checkboxes.items() if chk.isChecked()}
         self.accept()
 
+class PreviewDialog(QDialog):
+    """Show what the first scan of a newly watched folder would move."""
+
+    def __init__(self, planned_actions, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Preview Existing Files")
+        self.setMinimumSize(700, 480)
+        self.choice = "leave"
+
+        self.setStyleSheet("""
+            QDialog { background-color: #0b0b0d; }
+            QLabel#dialogHeader { color: #FFFFFF; font-size: 18px; font-weight: 800; }
+            QLabel#dialogSubheader { color: #86868c; font-size: 12px; }
+            QListWidget {
+                background-color: #16161a;
+                color: #f2f2f2;
+                border: 1px solid #26262b;
+                border-radius: 8px;
+                font-size: 12px;
+                padding: 6px;
+            }
+            QPushButton {
+                background-color: #7a0518;
+                color: #FFFFFF;
+                border: none;
+                padding: 9px 16px;
+                border-radius: 6px;
+                font-weight: 600;
+                font-size: 12px;
+            }
+            QPushButton:hover { background-color: #9c0b24; }
+            QPushButton#secondaryBtn { background-color: #232328; color: #e5e5e8; }
+            QPushButton#secondaryBtn:hover { background-color: #2d2d33; }
+        """)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 20, 22, 20)
+        layout.setSpacing(12)
+
+        header = QLabel("Preview Existing Files")
+        header.setObjectName("dialogHeader")
+        count = len(planned_actions)
+        noun = "file" if count == 1 else "files"
+        subtitle = QLabel(
+            f"{count} {noun} already in this folder would be organized. "
+            "Choose whether to move those existing files or only organize "
+            "files that arrive from now on."
+        )
+        subtitle.setObjectName("dialogSubheader")
+        subtitle.setWordWrap(True)
+        layout.addWidget(header)
+        layout.addWidget(subtitle)
+
+        listing = QListWidget()
+        for action in planned_actions[:200]:
+            listing.addItem(
+                f"{action['filename']}  ->  {action['dest_path']}"
+            )
+        if count > 200:
+            listing.addItem(f"...and {count - 200} more")
+        layout.addWidget(listing, stretch=1)
+
+        buttons = QHBoxLayout()
+        buttons.setSpacing(10)
+        btn_leave = QPushButton("Only Organize New Files")
+        btn_leave.setObjectName("secondaryBtn")
+        btn_leave.clicked.connect(self.leave_existing)
+        btn_organize = QPushButton("Organize Existing Files")
+        btn_organize.clicked.connect(self.organize_existing)
+        buttons.addStretch()
+        buttons.addWidget(btn_leave)
+        buttons.addWidget(btn_organize)
+        layout.addLayout(buttons)
+
+    def leave_existing(self):
+        self.choice = "leave"
+        self.accept()
+
+    def organize_existing(self):
+        self.choice = "organize"
+        self.accept()
+
+
 class SettingsWindow(QDialog):
     def __init__(self, config, parent=None):
         super().__init__(parent)
         self.config = config
+        self._startup_available = startup_manager.is_available()
+        self._initial_startup_checked = bool(
+            self._startup_available and startup_manager.is_startup_enabled()
+        )
+        self._startup_target_matches = bool(
+            self._startup_available
+            and startup_manager.is_startup_enabled(STARTUP_TARGET)
+        )
         self.setWindowTitle("FileOrganizerStealth - Settings")
 
         self.setWindowIcon(load_icon(ICON_PATH))
@@ -331,7 +532,7 @@ class SettingsWindow(QDialog):
         duplicate_row.setSpacing(10)
         duplicate_label = self._field_label("Duplicate files")
         duplicate_label.setFixedWidth(170)
-        self.combo_duplicate = QComboBox()
+        self.combo_duplicate = WheelSafeComboBox()
         self.combo_duplicate.addItem("Rename the new file (keep both)", "rename")
         self.combo_duplicate.addItem("Skip the new file", "skip")
         self.combo_duplicate.addItem("Overwrite the existing file", "overwrite")
@@ -345,7 +546,7 @@ class SettingsWindow(QDialog):
         age_row.setSpacing(10)
         age_label = self._field_label("Wait before moving")
         age_label.setFixedWidth(170)
-        self.spin_age = QSpinBox()
+        self.spin_age = WheelSafeSpinBox()
         self.spin_age.setRange(0, 300)
         self.spin_age.setSuffix(" seconds")
         self.spin_age.setValue(self.config.min_file_age_seconds)
@@ -391,10 +592,15 @@ class SettingsWindow(QDialog):
         startup_layout.addWidget(self._section_title("Startup & Diagnostics"))
 
         self.chk_startup = QCheckBox("Launch automatically when Windows starts")
-        if startup_manager.is_available():
-            self.chk_startup.setChecked(startup_manager.is_startup_enabled())
+        if self._startup_available:
+            self.chk_startup.setChecked(self._initial_startup_checked)
             startup_layout.addWidget(self.chk_startup)
             startup_layout.addWidget(self._checkbox_hint("Runs silently in the tray at login - no console window"))
+            if self._initial_startup_checked and not self._startup_target_matches:
+                startup_layout.addWidget(self._checkbox_hint(
+                    "The current startup entry points at a different copy of the app. "
+                    "Toggle this setting to point it at this copy."
+                ))
         else:
             self.chk_startup.setChecked(False)
             self.chk_startup.setEnabled(False)
@@ -491,7 +697,10 @@ class SettingsWindow(QDialog):
 
     def add_watch_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "Select Folder to Watch")
-        if folder and folder not in [self.list_widget.item(i).text() for i in range(self.list_widget.count())]:
+        if not folder:
+            return
+        folder = normalize_path(folder)
+        if folder not in [self.list_widget.item(i).text() for i in range(self.list_widget.count())]:
             self.list_widget.addItem(folder)
 
     def remove_watch_folder(self):
@@ -499,37 +708,42 @@ class SettingsWindow(QDialog):
             self.list_widget.takeItem(self.list_widget.row(item))
 
     def run_smart_scan(self):
-        home = Path.home()
+        documents = QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.DocumentsLocation
+        )
+        pictures = QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.PicturesLocation
+        )
+        videos = QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.MoviesLocation
+        )
+        music = QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.MusicLocation
+        )
 
-        # Added Archives to the scanner so it actually picks up your ZIP folder
         scan_targets = {
-            "Documents": [home / "OneDrive" / "Documents", home / "Documents"],
-            "Images": [home / "OneDrive" / "Pictures", home / "Pictures"],
-            "Videos": [home / "OneDrive" / "Videos", home / "Videos"],
-            "Audio": [home / "OneDrive" / "Music", home / "Music"],
-            "Code": [home / "OneDrive" / "Documents" / "VS code", home / "Documents" / "VS code"],
-            "Spreadsheets": [home / "OneDrive" / "Documents", home / "Documents"],
-            "Presentations": [home / "OneDrive" / "Documents", home / "Documents"],
-            "Archives": [home / "OneDrive" / "Documents", home / "Documents"]
+            "Documents": documents,
+            "Spreadsheets": documents,
+            "Presentations": documents,
+            "Archives": documents,
+            "Images": pictures,
+            "Videos": videos,
+            "Audio": music,
         }
 
         found_matches = {}
-        for cat, paths in scan_targets.items():
-            for p in paths:
-                if p.exists() and not self.path_inputs[cat].text():
-                    if cat not in found_matches:
-                        found_matches[cat] = str(p)
-                    break
+        for category, path in scan_targets.items():
+            if path and Path(path).is_dir() and not self.path_inputs[category].text():
+                found_matches.setdefault(category, path)
 
         if found_matches:
             dialog = ScanResultsDialog(found_matches, self)
             if dialog.exec():
                 selected = dialog.selected_results
                 if selected:
-                    for cat, path in selected.items():
-                        self.path_inputs[cat].setText(path)
+                    for category, path in selected.items():
+                        self.path_inputs[category].setText(path)
 
-                    self.chk_ext.setChecked(True)
                     self.btn_scan.setText("Scan Complete: Destinations Applied")
                     self.btn_scan.setStyleSheet("background-color: #2e7d32; color: white;")
                 else:
@@ -562,64 +776,136 @@ class SettingsWindow(QDialog):
             for pattern in self.txt_ignore_patterns.text().split(",")
             if pattern.strip()
         ]
+        routing_map = {
+            cat: normalize_path(txt.text().strip())
+            for cat, txt in self.path_inputs.items()
+            if txt.text().strip()
+        }
+        destination_errors = []
+        for category, path in routing_map.items():
+            error = validate_destination(path)
+            if error:
+                destination_errors.append(f"{category}: {error}")
+
+        dashboard_path = (
+            normalize_path(self.txt_db_path.text())
+            if self.txt_db_path.text().strip()
+            else ""
+        )
+        dashboard_error = ""
+        if dashboard_path and not Path(dashboard_path).is_file():
+            dashboard_error = (
+                "The FreelanceDashboard database must be an existing "
+                f"freelance.db file:\n{dashboard_path}"
+            )
+
+        watch_folders = [
+            normalize_path(self.list_widget.item(i).text())
+            for i in range(self.list_widget.count())
+        ]
+        watch_errors = []
+        for index, folder in enumerate(watch_folders):
+            others = watch_folders[:index] + watch_folders[index + 1:]
+            error = validate_watch_folder(folder, routing_map, others)
+            if error:
+                watch_errors.append(f"{folder}: {error}")
+
+        if destination_errors or watch_errors or dashboard_error:
+            sections = []
+            if watch_errors:
+                sections.append("Watch folders:\n" + "\n".join(watch_errors))
+            if destination_errors:
+                sections.append("Destinations:\n" + "\n".join(destination_errors))
+            if dashboard_error:
+                sections.append("Dashboard:\n" + dashboard_error)
+            QMessageBox.warning(
+                self,
+                "Invalid Folders",
+                "Fix these paths before saving:\n\n" + "\n\n".join(sections),
+            )
+            return
+
         self.config = replace(
             self.config,
-            watch_folders=[
-                self.list_widget.item(i).text()
-                for i in range(self.list_widget.count())
-            ],
-            routing_map={
-                cat: txt.text().strip()
-                for cat, txt in self.path_inputs.items()
-                if txt.text().strip()
-            },
+            watch_folders=list(dict.fromkeys(watch_folders)),
+            routing_map=routing_map,
             use_chronological=self.chk_chrono.isChecked(),
             sort_by_extension=self.chk_ext.isChecked(),
-            dashboard_db_path=self.txt_db_path.text().strip(),
+            dashboard_db_path=dashboard_path,
             duplicate_policy=self.combo_duplicate.currentData() or "rename",
             min_file_age_seconds=self.spin_age.value(),
             ignore_hidden=self.chk_hidden.isChecked(),
             ignore_patterns=ignore_patterns,
         )
 
-        if startup_manager.is_available():
-            if self.chk_startup.isChecked():
-                if not startup_manager.enable_startup(STARTUP_TARGET):
-                    logger.warning("Failed to enable startup registry entry")
-                    QMessageBox.warning(self, "Startup Failed", "Could not update the Windows registry to enable auto-start. Check your permissions.")
-                    self.chk_startup.setChecked(False)
-            else:
-                if not startup_manager.disable_startup():
-                    logger.warning("Failed to disable startup registry entry")
-                    QMessageBox.warning(self, "Startup Failed", "Could not update the Windows registry to disable auto-start. Check your permissions.")
-                    self.chk_startup.setChecked(True)
+        if self._startup_available:
+            desired_startup = self.chk_startup.isChecked()
+            if desired_startup != self._initial_startup_checked:
+                if desired_startup:
+                    if not startup_manager.enable_startup(STARTUP_TARGET):
+                        logger.warning("Failed to enable startup registry entry")
+                        QMessageBox.warning(
+                            self,
+                            "Startup Failed",
+                            "Could not update the Windows registry to enable "
+                            "auto-start. Check your permissions.",
+                        )
+                        self.chk_startup.setChecked(False)
+                        return
+                else:
+                    if not startup_manager.disable_startup():
+                        logger.warning("Failed to disable startup registry entry")
+                        QMessageBox.warning(
+                            self,
+                            "Startup Failed",
+                            "Could not update the Windows registry to disable "
+                            "auto-start. Check your permissions.",
+                        )
+                        self.chk_startup.setChecked(True)
+                        return
+                self._initial_startup_checked = desired_startup
 
         self.accept()
 
 class WatcherThread(QThread):
-    # Emitted from the background thread whenever a file is organized and
-    # matched to a dashboard project/client. Qt signals are thread-safe to
-    # emit from any thread; connect() in the GUI thread handles the marshal.
-    file_organized = pyqtSignal(str)
+    # Emitted once per scan with the number of files moved and a short
+    # sample of their names. Qt signals are thread-safe to emit from any
+    # thread; connect() in the GUI thread handles the marshal.
+    files_organized = pyqtSignal(int, str)
+    status_changed = pyqtSignal(int, int, str, str)
 
     def __init__(self, config, history=None):
         super().__init__()
         self.watcher = BackgroundWatcher(
             config,
             history=history,
-            on_file_organized=self.file_organized.emit,
+            on_files_organized=self._emit_batch,
+            on_status=self.status_changed.emit,
         )
+        self.invalid_destinations = self.watcher.invalid_destinations
+
+    def _emit_batch(self, moved_files):
+        count = len(moved_files)
+        names = [
+            data.get("filename", "")
+            for data in moved_files
+            if data.get("filename")
+        ]
+        sample = ", ".join(names[:3])
+        if count > 3:
+            sample = f"{sample}, +{count - 3} more"
+        self.files_organized.emit(count, sample)
 
     def run(self):
         self.watcher.start_watching()
 
-    def scan_now(self):
-        self.watcher.wake()
+    def retry_now(self):
+        self.watcher.retry_now()
 
-    def stop(self):
+    def stop(self, timeout_ms=5000):
         self.watcher.stop()
         self.quit()
-        self.wait()
+        return self.wait(timeout_ms)
 
 
 class StealthOrganizer:
@@ -633,11 +919,30 @@ class StealthOrganizer:
 
         self.thread = None
         self.is_paused = False
+        self.waiting_count = 0
+        self.failed_count = 0
+        self.last_error = ""
+        self.missing_folders = []
+        self.invalid_destination_count = 0
+        self._history_warning_shown = False
+        # QDialog/QMessageBox require a QWidget parent. This hidden widget is
+        # used for dialogs opened from the tray; passing the StealthOrganizer
+        # object itself raises TypeError and killed the windowed build.
+        self.ui_parent = QWidget()
+        self.ui_parent.setWindowFlag(Qt.WindowType.Tool)
         self.config = self.load_config()
+        config_warning = consume_load_warning()
         self.history = MoveHistory(HISTORY_PATH)
         logger.info("FileOrganizerStealth starting up")
 
         self.init_tray()
+        if config_warning:
+            self.tray.showMessage(
+                "Settings Reset",
+                config_warning,
+                QSystemTrayIcon.MessageIcon.Warning,
+                8000,
+            )
 
         if self.config.watch_folders:
             self.start_watching()
@@ -692,13 +997,49 @@ class StealthOrganizer:
 
     def update_tray_state(self):
         folder_count = len(self.config.watch_folders)
+        self.missing_folders = [
+            folder
+            for folder in self.config.watch_folders
+            if folder and not Path(folder).is_dir()
+        ]
 
         if folder_count and not self.is_paused:
             noun = "folder" if folder_count == 1 else "folders"
-            self.status_action.setText(f"Watching {folder_count} {noun}")
-            self.tray.setToolTip(
-                f"FileOrganizerStealth Active\nWatching {folder_count} {noun}"
-            )
+            status = f"Watching {folder_count} {noun}"
+            tooltip = f"FileOrganizerStealth Active\nWatching {folder_count} {noun}"
+
+            if self.missing_folders:
+                status += f" - {len(self.missing_folders)} unavailable"
+                tooltip += (
+                    "\nUnavailable: "
+                    + ", ".join(self.missing_folders[:3])
+                )
+            if self.waiting_count:
+                waiting_noun = "file" if self.waiting_count == 1 else "files"
+                status += f" - {self.waiting_count} waiting"
+                tooltip += (
+                    f"\nWaiting on {self.waiting_count} {waiting_noun}"
+                )
+            if self.failed_count:
+                failed_noun = "file" if self.failed_count == 1 else "files"
+                status += f" - {self.failed_count} failed"
+                tooltip += (
+                    f"\n{failed_noun.capitalize()} that could not be moved: "
+                    f"{self.failed_count} (use Scan Now to retry)"
+                )
+            if self.invalid_destination_count:
+                status += (
+                    f" - {self.invalid_destination_count} unsafe "
+                    "destination(s) ignored"
+                )
+                tooltip += (
+                    "\nSome destinations were rejected as unsafe; open "
+                    "Settings to fix them."
+                )
+            if self.last_error and (self.waiting_count or self.failed_count):
+                tooltip += f"\nLast error: {self.last_error[:120]}"
+            self.status_action.setText(status)
+            self.tray.setToolTip(tooltip)
             self.pause_action.setText("Pause Watching")
             self.pause_action.setEnabled(True)
             self.scan_action.setEnabled(True)
@@ -716,36 +1057,140 @@ class StealthOrganizer:
             self.scan_action.setEnabled(False)
 
     def open_settings(self):
-        dialog = SettingsWindow(self.config, self)
-        if dialog.exec():
-            self.config = dialog.config
+        was_paused = self.is_paused
+        dialog = SettingsWindow(self.config, self.ui_parent)
+        if not dialog.exec():
+            return
 
-            try:
-                self.save_config(self.config)
-            except (OSError, TypeError, ValueError) as e:
-                logger.error(f"Failed to save config '{CONFIG_PATH}': {e}")
-                QMessageBox.warning(
-                    self,
-                    "Could Not Save Settings",
-                    f"Your settings are active for this session, but couldn't be written to:\n{CONFIG_PATH}\n\nError: {e}",
-                )
+        self.config = dialog.config
 
+        try:
+            self.save_config(self.config)
+        except (OSError, TypeError, ValueError) as e:
+            logger.error(f"Failed to save config '{CONFIG_PATH}': {e}")
+            QMessageBox.warning(
+                self.ui_parent,
+                "Could Not Save Settings",
+                f"Your settings are active for this session, but couldn't be written to:\n{CONFIG_PATH}\n\nError: {e}",
+            )
+
+        if was_paused:
+            if self.thread:
+                self.thread.stop()
+            self.thread = None
+            self.is_paused = True
+            self.update_tray_state()
+        else:
             self.start_watching()
 
+    def _preview_unseen_folders(self):
+        """Show one dry-run preview before the first scan of a new folder."""
+        previewed = set(self.config.previewed_watch_folders)
+        unseen = [
+            folder
+            for folder in self.config.watch_folders
+            if folder not in previewed and Path(folder).is_dir()
+        ]
+        if not unseen:
+            return
+
+        routing_map, _problems = filter_routing_map(self.config.routing_map)
+        planned = []
+        for folder in unseen:
+            planned.extend(
+                sort_folder(
+                    folder,
+                    use_chronological=self.config.use_chronological,
+                    routing_map=routing_map,
+                    sort_by_extension=self.config.sort_by_extension,
+                    active_projects=[],
+                    duplicate_policy=self.config.duplicate_policy,
+                    ignore_patterns=self.config.ignore_patterns,
+                    ignore_hidden=self.config.ignore_hidden,
+                    # A dry run is safe to preview immediately; postponing
+                    # young files here would hide them from the first-scan
+                    # choice and let them move later without consent.
+                    min_file_age_seconds=0,
+                    dry_run=True,
+                )
+            )
+
+        if planned:
+            dialog = PreviewDialog(planned, self.ui_parent)
+            dialog.exec()
+            if dialog.choice == "leave":
+                existing = []
+                for folder in unseen:
+                    try:
+                        with os.scandir(folder) as entries:
+                            existing.extend(
+                                entry.path
+                                for entry in entries
+                                if entry.is_file(follow_symlinks=False)
+                            )
+                    except OSError as e:
+                        logger.warning(
+                            f"Could not list '{folder}' for preview exclusions: {e}"
+                        )
+                self.history.exclude_paths(existing)
+                logger.info(
+                    f"Left {len(existing)} existing file(s) in newly watched "
+                    "folder(s) untouched"
+                )
+
+        self.config = replace(
+            self.config,
+            previewed_watch_folders=list(
+                dict.fromkeys(
+                    self.config.previewed_watch_folders + unseen
+                )
+            ),
+        )
+        try:
+            self.save_config(self.config)
+        except (OSError, TypeError, ValueError) as e:
+            logger.error(f"Failed to save preview state: {e}")
+
     def start_watching(self):
-        if self.thread:
-            self.thread.stop()
+        if self.thread and not self.thread.stop():
+            logger.warning(
+                "Previous watcher thread did not stop within the timeout; "
+                "not starting a second watcher"
+            )
+            self.update_tray_state()
+            return
         self.thread = None
-        self.is_paused = False
+        self.waiting_count = 0
+        self.failed_count = 0
+        self.last_error = ""
+        self.invalid_destination_count = 0
+        self._history_warning_shown = False
 
         if not self.config.watch_folders:
             self.update_tray_state()
             return
 
+        self._preview_unseen_folders()
+
         self.thread = WatcherThread(self.config, self.history)
-        self.thread.file_organized.connect(self.show_organize_alert)
+        self.thread.files_organized.connect(self.show_organize_summary)
+        self.thread.status_changed.connect(self.update_health)
         self.thread.start()
+        self.invalid_destination_count = len(self.thread.invalid_destinations)
         self.update_tray_state()
+
+        if self.thread.invalid_destinations:
+            details = "\n".join(self.thread.invalid_destinations[:3])
+            remaining = len(self.thread.invalid_destinations) - 3
+            if remaining > 0:
+                details += f"\nand {remaining} more"
+            self.tray.showMessage(
+                "Unsafe Destinations Ignored",
+                f"{details}\nOpen Settings to fix them.",
+                QSystemTrayIcon.MessageIcon.Warning,
+                6000,
+            )
+            return
 
         count = len(self.config.watch_folders)
         noun = "folder" if count == 1 else "folders"
@@ -769,6 +1214,8 @@ class StealthOrganizer:
             self.thread.stop()
         self.thread = None
         self.is_paused = True
+        self.waiting_count = 0
+        self.last_error = ""
         self.update_tray_state()
         self.tray.showMessage(
             "FileOrganizerStealth",
@@ -785,7 +1232,7 @@ class StealthOrganizer:
 
     def scan_now(self):
         if self.thread and self.thread.isRunning():
-            self.thread.scan_now()
+            self.thread.retry_now()
             self.tray.showMessage(
                 "FileOrganizerStealth",
                 "Scanning watched folders now.",
@@ -794,7 +1241,22 @@ class StealthOrganizer:
             )
 
     def open_history(self):
-        HistoryDialog(self.history, self).exec()
+        HistoryDialog(
+            self.history,
+            self.ui_parent,
+            on_undone=self._handle_undone,
+        ).exec()
+
+    def _handle_undone(self, record):
+        if not self.config.dashboard_db_path:
+            return
+        try:
+            DashboardBridge(self.config.dashboard_db_path).mark_restored(
+                record.get("dest_path", ""),
+                record.get("source_path", ""),
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"Could not update the dashboard after undo: {e}")
 
     def open_logs(self):
         if not os.path.exists(LOG_PATH):
@@ -815,24 +1277,64 @@ class StealthOrganizer:
                 3000,
             )
 
-    def show_organize_alert(self, message):
+    def show_organize_summary(self, count, sample):
+        if count <= 0:
+            return
+        noun = "file" if count == 1 else "files"
+        message = f"Moved {count} {noun}"
+        if sample:
+            message += f"\n{sample}"
         self.tray.showMessage(
-            "Stealth Organizer",
-            f"Organized: {message}",
+            "FileOrganizerStealth",
+            message,
             QSystemTrayIcon.MessageIcon.Information,
             3000,
         )
 
+    def update_health(self, waiting, failed, last_error, missing=""):
+        self.waiting_count = max(0, int(waiting))
+        self.failed_count = max(0, int(failed))
+        self.last_error = last_error or ""
+        if missing:
+            self.missing_folders = [
+                line for line in missing.splitlines() if line
+            ]
+        else:
+            self.missing_folders = []
+        if (
+            self.thread
+            and self.thread.watcher.history_failed
+            and not self._history_warning_shown
+        ):
+            self._history_warning_shown = True
+            self.tray.showMessage(
+                "Sorting Paused",
+                self.thread.watcher.history_error
+                or "Move history could not be written.",
+                QSystemTrayIcon.MessageIcon.Warning,
+                6000,
+            )
+        self.update_tray_state()
+
     def quit_app(self):
         logger.info("FileOrganizerStealth shutting down")
-        if self.thread:
-            self.thread.stop()
+        if self.thread and not self.thread.stop(timeout_ms=10000):
+            logger.warning("Watcher thread did not stop before shutdown")
         self.thread = None
         self.tray.hide()
         self.app.quit()
 
 
+def release_instance_mutex():
+    global _mutex_handle
+    if os.name == "nt" and _mutex_handle is not None:
+        with contextlib.suppress(OSError):
+            _kernel32().CloseHandle(_mutex_handle)
+        _mutex_handle = None
+
+
 def main():
+    install_exception_hooks()
     try:
         migrated = migrate_legacy_data(PROJECT_ROOT)
     except OSError as e:
@@ -847,8 +1349,7 @@ def main():
     app.setQuitOnLastWindowClosed(False)
     app.setWindowIcon(load_icon(ICON_PATH))
 
-    lock = QLockFile(instance_lock_path())
-    if not lock.tryLock(100):
+    if not acquire_instance_mutex():
         QMessageBox.information(
             None,
             "FileOrganizerStealth",
@@ -856,11 +1357,22 @@ def main():
         )
         return 1
 
+    lock = QLockFile(instance_lock_path())
+    if not lock.tryLock(100):
+        QMessageBox.information(
+            None,
+            "FileOrganizerStealth",
+            "FileOrganizerStealth is already running.",
+        )
+        release_instance_mutex()
+        return 1
+
     try:
         StealthOrganizer(app)
         return app.exec()
     finally:
         lock.unlock()
+        release_instance_mutex()
 
 
 if __name__ == "__main__":

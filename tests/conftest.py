@@ -16,7 +16,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 # Keep the production log file out of the repository during tests. The
 # logger reads this path when it is configured on the first get_logger()
 # call, so override it before importing any application modules.
-import logger_setup  # noqa: E402
+import logger_setup
 
 logger_setup.LOG_PATH = str(Path(tempfile.gettempdir()) / "fileorganizer_stealth_pytest.log")
 
