@@ -1,0 +1,29 @@
+{
+    "config_version": 3,
+    "watch_folders": [
+        "C:\\Users\\Example\\Downloads"
+    ],
+    "use_chronological": true,
+    "routing_map": {
+        "Images": "C:\\Users\\Example\\Pictures",
+        "Documents": "C:\\Users\\Example\\Documents",
+        "Spreadsheets": "C:\\Users\\Example\\Documents",
+        "Presentations": "C:\\Users\\Example\\Documents",
+        "Code": "C:\\Users\\Example\\Documents\\Projects",
+        "Archives": "C:\\Users\\Example\\Documents",
+        "Videos": "C:\\Users\\Example\\Videos",
+        "Audio": "C:\\Users\\Example\\Music"
+    },
+    "sort_by_extension": false,
+    "dashboard_db_path": "",
+    "duplicate_policy": "rename",
+    "ignore_patterns": [
+        "desktop.ini",
+        "Thumbs.db",
+        "~$*",
+        ".DS_Store"
+    ],
+    "ignore_hidden": true,
+    "min_file_age_seconds": 10,
+    "previewed_watch_folders": []
+}

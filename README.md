@@ -1,31 +1,38 @@
 # FileOrganizerStealth
 
-A silent, background-running desktop utility built with PyQt6 that automatically organizes files across your entire system.
-
-Unlike standard file managers, FileOrganizerStealth runs invisibly in the system tray, watching high-traffic directories (like Downloads) and instantly routing files to custom local or cloud destinations based on their exact file type.
+A quiet Windows tray utility built with PyQt6. It watches folders such as
+Downloads, waits for new files to settle, and moves them into the destinations
+you configure. There is no main window and no console: the app lives in the
+system tray and reports through tray notifications and a local log.
 
 ---
 
 ## Features
 
-* Watch multiple high-traffic folders simultaneously
-* Map specific file categories (Images, Documents, Code) to custom drives or cloud folders
-* Dynamically generate exact file-type folders (e.g., `PDF/`, `DOCX/`)
-* Smart System Scan to automatically find existing Windows and OneDrive destination folders
-* Chronological sub-sorting to organize files by `Year/Month`
-* Stealth operation via the Windows system tray with zero desktop clutter
-* Built-in collision handling with configurable duplicate policy: rename the new file, skip it, or overwrite the existing one
-* Safety rules for ignore patterns, hidden/system files, symlinks, and app-owned files (`config.json`, logs, history)
-* Configurable settle window (10 seconds by default) so files are not moved while they are still being written
-* Move history with one-click undo from the tray, stored locally in `%APPDATA%\FileOrganizerStealth\history.db`
-* Tray controls for pause/resume, Scan Now, move history, settings, and logs
-* Single-instance guard so two copies cannot watch and move the same folders
-* Portable user data: config, history, and logs live in `%APPDATA%\FileOrganizerStealth`, not the install folder
-* Packaged Windows build with PyInstaller and an optional Inno Setup installer
-* Skips files that are still actively downloading, even ones that write directly to their final extension instead of a `.part`/`.crdownload` staging name
-* Optional launch at Windows login, registered silently via the registry (no console window)
-* Rotating log file (`stealth_organizer.log`) with a one-click "View Logs" button, since a tray app has no visible console
-* Optional link to a [FreelanceDashboard](../FreelanceDashboard) instance: organized files are matched to active projects/clients by filename and logged to a shared SQLite database for the dashboard to pick up
+- Watch multiple folders and route each file category to its own destination
+- Optional exact file-type folders (for example `PDF/`, `DOCX/`, `ZIP/`)
+- Optional chronological sub-folders such as `2026/12-December`
+- Duplicate policies: rename the new file, skip it, or overwrite with a
+  recoverable backup
+- A first-scan preview for every newly watched folder, with **Organize Existing
+  Files** and **Only Organize New Files** choices
+- Undo that restores the file, verifies that it has not changed, and excludes
+  restored files from being organized again until their contents change
+- Safe moves that never silently overwrite a destination and never leave a
+  duplicate behind when a source cannot be deleted
+- Destination and watch-folder validation: drive roots, Windows, Program Files,
+  ProgramData, the app's own data folder, user-profile roots, device paths, and
+  admin shares are rejected
+- Bounded retries with backoff (5 s, 15 s, 60 s, 5 min, 15 min; eight attempts)
+  plus failed/waiting counts in the tray
+- Unavailable watch folders and rejected destinations shown in the tray status
+- A single-instance guard and a named mutex used by the installer
+- Optional launch at Windows login, written only when the setting changes
+- Optional FreelanceDashboard link that logs only files matched to a project
+- Rotating local log, move history, and settings stored in
+  `%APPDATA%\FileOrganizerStealth`
+- Packaged Windows build with PyInstaller, plus an optional Inno Setup
+  installer
 
 ---
 
@@ -33,51 +40,91 @@ Unlike standard file managers, FileOrganizerStealth runs invisibly in the system
 
 ### 1. Install dependencies
 
-```bash
-pip install -r requirements.txt
+Python 3.11 or newer is required. The current build is tested with Python
+3.14.6 and PyQt6 6.11.0.
 
+```powershell
+python -m pip install -r requirements.txt
 ```
 
 ### 2. Run the app
 
-```bash
+```powershell
 python src/main.py
-
 ```
 
-To run without a console window (recommended for everyday use), launch with `pythonw` instead:
+To run without a console window, use `pythonw`:
 
-```bash
+```powershell
 pythonw src/main.py
-
 ```
 
-This is also exactly what happens automatically if you enable **Launch automatically when Windows starts** in Settings.
+On first run, the app opens Settings. Add at least one watch folder and set the
+destinations you want. Saving starts the watcher immediately.
 
-On first run, any existing project-root `config.json`, `history.db`, and `stealth_organizer.log` are copied into `%APPDATA%\FileOrganizerStealth`. The originals are left in place.
+Existing project-root `config.json`, `history.db`, and `stealth_organizer.log`
+files are copied into `%APPDATA%\FileOrganizerStealth` once. This migration is
+marked as complete so deleting the AppData copy later does not silently restore
+an old repository copy.
+
+---
+
+## First Scan of a New Folder
+
+When you add a watch folder that has not been seen before, the app runs a
+dry-run preview before moving anything. It lists the files that would be
+organized:
+
+- **Only Organize New Files** leaves the files already in the folder untouched.
+  Each existing file is recorded in a persistent exclusion list. A file becomes
+  eligible again only if its size or modified time changes, or if you choose
+  **Re-enable All Skipped** in Move History.
+- **Organize Existing Files** lets the watcher organize the folder normally.
+
+The preview is a dry run: it does not create destination folders and does not
+move files. Young or still-downloading files are included in the preview so
+that the choice covers everything currently in the folder.
+
+The first scan also requires files to settle. A file must be at least
+`min_file_age_seconds` old (10 seconds by default) and must have the same size
+and modified time on two consecutive scans (5 seconds apart). This prevents
+moving a file while a browser or cloud client is still writing it.
 
 ---
 
 ## Build the Windows App
 
-Development runs use `python src/main.py`; the packaged build does not require Python on the target machine.
+Development runs use `python src/main.py`; the packaged build does not require
+Python on the target machine.
 
 ```powershell
-pip install -r requirements-dev.txt
+python -m pip install -r requirements-dev.txt
 powershell -ExecutionPolicy Bypass -File packaging\build.ps1
 ```
 
-The executable is written to `dist\FileOrganizerStealth\FileOrganizerStealth.exe`.
+The build runs the test suite and Ruff first. Use `-SkipChecks` only when you
+intentionally want to package without those checks.
 
-To compile the installer, install [Inno Setup 6](https://jrsoftware.org/isinfo.php), then run:
+The executable is written to:
+
+```text
+dist\FileOrganizerStealth\FileOrganizerStealth.exe
+```
+
+To compile the installer, install [Inno Setup 6](https://jrsoftware.org/isinfo.php)
+and run:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File packaging\build.ps1 -Installer
 ```
 
-The installer is written to `dist\installer\FileOrganizerStealth-Setup.exe`. It installs per user under `%LOCALAPPDATA%\Programs\FileOrganizerStealth`. If you enable launch-at-login from Settings, the registry entry points at the packaged executable rather than `main.py`.
+The installer is written to `dist\installer\FileOrganizerStealth-Setup.exe`. It
+installs per user under `%LOCALAPPDATA%\Programs\FileOrganizerStealth`, uses the
+same named mutex as the running app, and removes the launch-at-login registry
+value during uninstall. Your settings and move history are kept.
 
-The build uses `assets\FileOrganizerStealth.ico` for the executable and installer. Regenerate the tray/ICO assets from the master PNG with:
+The build uses `assets\FileOrganizerStealth.ico`. Regenerate the tray and icon
+assets from the master PNG with:
 
 ```powershell
 python packaging\generate_icons.py
@@ -87,119 +134,233 @@ python packaging\generate_icons.py
 
 ## Running Tests
 
-The test suite covers the sorting engine and safety rules, move history/undo, dashboard bridge, config handling, and headless GUI/tray smoke tests:
-
-```bash
-pip install -r requirements-dev.txt
-python -m pytest
+```powershell
+python -m pip install -r requirements-dev.txt
+python -m pytest -q
+python -m ruff check src tests
 ```
+
+The suite covers safe moves, sorting rules, duplicate handling, undo and
+exclusions, config migration, path validation, retry limits, settlement,
+dashboard matching, and offscreen GUI/tray smoke tests. The GUI tests use Qt's
+`offscreen` platform, so they do not need a visible desktop.
 
 ---
 
-## Config Format
+## Configuration
 
-The app saves your routing preferences in `%APPDATA%\FileOrganizerStealth\config.json`. Settings update automatically when using the UI, but you can also edit this file directly:
+Settings normally live in `%APPDATA%\FileOrganizerStealth\config.json` and are
+managed by the Settings dialog. A generic template is committed as
+`config.example.json`; the real config is intentionally ignored by git.
 
 ```json
 {
-    "config_version": 2,
+    "config_version": 3,
     "watch_folders": [
-        "C:/Users/saidm/Downloads"
+        "C:\\Users\\Example\\Downloads"
     ],
-    "use_chronological": false,
+    "use_chronological": true,
     "routing_map": {
-        "Images": "C:\\Users\\saidm\\OneDrive\\Pictures",
-        "Documents": "C:\\Users\\saidm\\OneDrive\\Documents",
-        "Code": "C:\\Users\\saidm\\OneDrive\\Documents\\VS code",
-        "Archives": "C:\\Users\\saidm\\OneDrive\\Documents"
+        "Images": "C:\\Users\\Example\\Pictures",
+        "Documents": "C:\\Users\\Example\\Documents",
+        "Spreadsheets": "C:\\Users\\Example\\Documents",
+        "Presentations": "C:\\Users\\Example\\Documents",
+        "Code": "C:\\Users\\Example\\Documents\\Projects",
+        "Archives": "C:\\Users\\Example\\Documents",
+        "Videos": "C:\\Users\\Example\\Videos",
+        "Audio": "C:\\Users\\Example\\Music"
     },
-    "sort_by_extension": true,
-    "dashboard_db_path": "C:\\Users\\saidm\\OneDrive\\Documents\\VS code\\FreelanceDashboard\\data\\freelance.db",
+    "sort_by_extension": false,
+    "dashboard_db_path": "",
     "duplicate_policy": "rename",
-    "ignore_patterns": ["desktop.ini", "Thumbs.db", "~$*", ".DS_Store"],
+    "ignore_patterns": [
+        "desktop.ini",
+        "Thumbs.db",
+        "~$*",
+        ".DS_Store"
+    ],
     "ignore_hidden": true,
-    "min_file_age_seconds": 10
+    "min_file_age_seconds": 10,
+    "previewed_watch_folders": []
 }
-
 ```
 
 Notes:
 
-* If a category is left out of `routing_map` (or left blank in the UI), files of that type will be sorted locally inside the watched folder.
-* `sort_by_extension` forces the engine to append exact folders (like `\ZIP`) to the end of the routing path.
-* `dashboard_db_path` is optional. Leave it blank (or omit it) to run the organizer standalone with no dashboard integration.
-* `duplicate_policy` is `rename` (keep both files), `skip` (leave the existing destination untouched), or `overwrite` (replace it).
-* `ignore_patterns` are glob patterns applied to file names. `ignore_hidden` also skips Windows hidden/system files, dotfiles, and symlinks.
-* `min_file_age_seconds` defers files until they have been unchanged for that many seconds. The settings UI limits it to 0–300.
-* Older `config.json` files are migrated on load; `target_folder` is still accepted as a legacy single watched folder.
+- Paths are expanded (`~`, `%VAR%`) and stored as normalized absolute paths.
+- If a category is absent from `routing_map` or left blank in the UI, files of
+  that category are sorted locally inside the watched folder.
+- `sort_by_extension` adds an exact file-type folder (for example `PDF`) to the
+  selected destination, or creates it locally if no destination is set.
+- `use_chronological` adds `Year/MonthName` folders, for example
+  `2026/12-December`. The date comes from the file's modified time.
+- `duplicate_policy` is `rename` (keep both), `skip` (leave the destination
+  alone), or `overwrite` (move the old destination to a backup, then place the
+  new file). Overwrite backups stay on disk and are recorded in history so undo
+  can restore them.
+- `ignore_patterns` are case-insensitive glob patterns matched against file
+  names. `ignore_hidden` also skips Windows hidden/system files, dotfiles, and
+  symlinks.
+- `min_file_age_seconds` defers young files. The settings UI limits it to
+  0–300 seconds. Zero disables the settle wait and stability check.
+- `previewed_watch_folders` is maintained by the first-scan preview. Removing a
+  folder from `watch_folders` and adding it again keeps its preview decision.
+- Older config files are migrated on load. The legacy single-folder
+  `target_folder` key is still accepted, and a UTF-8 BOM is tolerated.
+- A corrupt config is backed up as `config.json.bak` before defaults are
+  returned; the tray shows a warning.
+
+### Allowed locations
+
+Watch folders and destinations cannot be:
+
+- A drive root such as `C:\`
+- Inside Windows, Program Files, ProgramData, or the app's AppData folder
+- The shared `Users` folder or the current user-profile root
+- A device path such as `\\?\C:\Windows` or an administrative share such as
+  `\\server\C$`
+
+A watch folder must exist, cannot be the same as or inside a destination, and
+cannot overlap another watch folder. Routes that fail validation after the app
+starts are skipped and reported in the tray instead of being used.
 
 ---
 
 ## Supported File Types
 
-The engine automatically recognizes and categorizes:
+| Category | Extensions |
+| --- | --- |
+| Images | `.jpg`, `.jpeg`, `.png`, `.gif`, `.bmp`, `.webp`, `.svg`, `.heic`, `.tif`, `.tiff` |
+| Documents | `.pdf`, `.doc`, `.docx`, `.txt`, `.rtf`, `.odt`, `.md`, `.epub` |
+| Spreadsheets | `.xls`, `.xlsx`, `.csv`, `.ods` |
+| Presentations | `.ppt`, `.pptx`, `.odp` |
+| Code | `.py`, `.js`, `.ts`, `.html`, `.css`, `.cpp`, `.c`, `.h`, `.cs`, `.java`, `.json`, `.xml`, `.yaml`, `.yml`, `.sql`, `.ipynb` |
+| Archives | `.zip`, `.rar`, `.7z`, `.tar`, `.gz`, `.iso` |
+| Videos | `.mp4`, `.mkv`, `.avi`, `.mov`, `.wmv`, `.flv`, `.webm`, `.m4v` |
+| Audio | `.mp3`, `.wav`, `.aac`, `.flac`, `.ogg`, `.m4a`, `.opus` |
+| Executables | `.exe`, `.msi`, `.apk`, `.bat` |
+| Fonts | `.ttf`, `.otf` |
 
-* **Images**: `.png`, `.jpg`, `.jpeg`, `.gif`, `.bmp`, `.webp`, `.svg`, `.heic`, `.tiff`
-* **Documents**: `.pdf`, `.docx`, `.txt`, `.rtf`, `.odt`, `.doc`
-* **Spreadsheets**: `.xlsx`, `.csv`, `.xls`, `.ods`
-* **Presentations**: `.pptx`, `.ppt`, `.odp`
-* **Code**: `.py`, `.js`, `.html`, `.css`, `.cpp`, `.json`, `.yaml`, `.sql`, etc.
-* **Archives**: `.zip`, `.rar`, `.7z`, `.tar`, `.gz`
-* **Videos**: `.mp4`, `.mkv`, `.avi`, `.mov`, `.wmv`, `.flv`
-* **Audio**: `.mp3`, `.wav`, `.aac`, `.flac`, `.ogg`, `.m4a`
-* **Executables**: `.exe`, `.msi`, `.apk`, `.bat`
-* **Fonts**: `.ttf`, `.otf`
+Unknown extensions go to **Others**. Files with no extension at all are not
+organized because they are often system or configuration files; this is
+deliberate.
 
-Files still being downloaded are skipped rather than moved mid-write. Anything with a `.crdownload`, `.part`, `.tmp`, or `.download` extension is ignored outright; anything else waits until it has been unchanged for the configured settle window (10 seconds by default) and is retried on the next poll cycle.
+### Incomplete downloads
 
----
+Files ending in `.!qb`, `.aria2`, `.crdownload`, `.download`, `.opdownload`,
+`.part`, or `.tmp` are ignored. If a file has a sibling with one of those
+suffixes, it is skipped until the download finishes. Other files must pass the
+settle check described above.
 
-## FreelanceDashboard Integration (optional)
+### Duplicate names and compound extensions
 
-If you point **FreelanceDashboard Database** (in Settings) at a `freelance.db` file shared with a [FreelanceDashboard](../FreelanceDashboard) JavaFX app, every file the organizer moves is additionally:
-
-1. Matched against that database's active projects/clients by filename (whole-word match, so "App" won't match "Apple")
-2. Typed as `INVOICE`, `CONTRACT`, `ASSET`, or `GENERAL` based on filename keywords
-3. Logged to a `project_documents` table in the shared SQLite database, in WAL mode so both apps can read/write concurrently without locking each other out
-
-This is purely additive metadata for the dashboard to consume — it does **not** change where files physically land; your `routing_map`, chronological sub-folders, and extension folders all behave exactly as configured regardless of whether a dashboard is linked.
-
-Leave the field blank to run fully standalone.
-
----
-
-## Logging
-
-All lifecycle events, file moves, skips, and errors are written to `%APPDATA%\FileOrganizerStealth\stealth_organizer.log`, since the tray app has no visible console to print to. The log rotates automatically at 2MB (keeping 3 backups) so it won't grow unbounded.
-
-Move history is kept separately in `%APPDATA%\FileOrganizerStealth\history.db` (latest 1,000 moves) so **Move History → Undo Selected** works even when the dashboard link is disabled.
-
-Open the log directly via **Settings → Startup & Diagnostics → View Logs**, or from the file itself. Uninstalling the app does not delete your config or history.
+Under the default `rename` policy, `report.pdf` becomes `report (1).pdf`.
+Compound suffixes stay intact: `archive.tar.gz` becomes
+`archive (1).tar.gz`, not `archive.tar (1).gz`.
 
 ---
 
-## Usage
+## Retries and Status
 
-* **Open Settings**: Right-click the tray icon and select "Settings"
-* **Pause / Resume Watching**: Temporarily stop moving files without quitting the app
-* **Scan Now**: Wake the watcher immediately instead of waiting for the next poll
-* **Move History**: Review recent moves, undo one, or open its destination folder
-* **Open Logs**: Jump straight to the rotating log file
-* **Watched Folders**: Add or remove the folders the app monitors
-* **File Handling**: Choose the duplicate policy, settle window, hidden-file handling, and ignore patterns
-* **Sorting Behavior**: Toggle exact file-type folders and chronological (`Year/Month`) sub-sorting, or run a Smart Scan to auto-detect existing Windows/OneDrive destinations
-* **FreelanceDashboard Link**: Optionally point at a shared `freelance.db` to log organized files against your projects
-* **Startup & Diagnostics**: Enable launch-at-login, or open the log file
-* **Custom Destinations**: Leave a category blank to sort locally, or click "Browse" to set a global destination
-* **Quit**: Right-click the tray icon and select "Quit Organizer" to safely stop the background thread
+A failed move is retried after 5 seconds, then 15 seconds, 60 seconds,
+5 minutes, and 15 minutes. After eight attempts the file is marked failed and
+is no longer retried automatically. The tray tooltip shows waiting and failed
+counts, the newest error, unavailable watch folders, and ignored destinations.
+
+**Scan Now** wakes the watcher immediately, clears retry cooldowns, and gives
+failed files a fresh set of attempts.
+
+If the move history database cannot be written, sorting pauses instead of
+making moves that cannot be undone. The tray shows a warning and Scan Now
+retries after the database problem is fixed.
+
+---
+
+## Move History and Undo
+
+Move History shows the latest moves first, 200 at a time; **Show Older** loads
+more up to the stored limit of 1,000 entries. Times are shown in the local time
+zone.
+
+Undo verifies the destination's size and modified time before restoring the
+file. If the destination is missing (for example an offline drive) or has
+changed, the move is marked **Missing** or **Changed** and can be retried later.
+For a changed file, the dialog also offers **Restore Anyway** after a
+confirmation.
+
+After a restore, the original path is added to a persistent exclusion list so
+the watcher does not immediately move the same file again. If you replace or
+edit the restored file, its signature changes and it becomes sortable again.
+Use **Allow Re-sorting** for one selected file or **Re-enable All Skipped** to
+clear all exclusions.
+
+---
+
+## FreelanceDashboard Integration (Optional)
+
+Set **FreelanceDashboard Database** in Settings to an existing `freelance.db`
+file used by
+[FreelanceDashboard](https://github.com/XcharizardY/FreelanceDashboard). The
+organizer never creates a database for a mistyped path and does not change the
+dashboard's SQLite journal mode.
+
+For each moved file, the organizer:
+
+1. Matches whole tokens in the filename against active projects and clients
+   (underscores and other separators count as boundaries).
+2. Prefers a project-name match. A client match is used only when it identifies
+   exactly one project; ambiguous files are left unassigned.
+3. Types the file as `INVOICE`, `CONTRACT`, `ASSET`, or `GENERAL` using whole
+   filename tokens.
+4. Logs it to `project_documents` **only when a project was matched**.
+
+Unmatched personal files are not written to the shared database. The dashboard
+link is metadata only; it does not change where files physically land. Undo
+updates the matching dashboard row to `RESTORED` and points it at the restored
+path. Leave the field blank to run fully standalone.
+
+---
+
+## Logging and Privacy
+
+The rotating log is at
+`%APPDATA%\FileOrganizerStealth\stealth_organizer.log`. It rotates at 2 MB and
+keeps three backups. It records lifecycle events, moved-file source and
+destination paths, skipped-file reasons (usually at debug level), and errors.
+Because full paths are recorded, review the log before sharing it.
+
+Move history is stored separately at
+`%APPDATA%\FileOrganizerStealth\history.db` so undo works without the dashboard.
+Uninstalling the app does not delete either file.
+
+Open the log from the tray menu (**Open Logs**) or from Settings.
+
+---
+
+## Tray Controls
+
+- **Status** shows watched folder count, waiting/failed files, unavailable
+  folders, and rejected destinations
+- **Pause / Resume Watching** stops or restarts moving files without quitting
+- **Scan Now** wakes the watcher and clears retry cooldowns
+- **Move History** reviews moves, retries undo, opens destinations, and manages
+  re-sorting exclusions
+- **Settings** edits watch folders, destinations, duplicate policy, settlement,
+  ignore rules, dashboard link, and startup behavior
+- **Open Logs** opens the rotating log file
+- **Quit Organizer** stops the watcher and exits
+
+Saving Settings while paused keeps the app paused.
 
 ---
 
 ## Requirements
 
-* Python 3.9+ for development
-* Windows (the tray integration, startup registration via the registry, and log-file opening are all Windows-specific)
-* PyQt6
-* PyInstaller and Inno Setup 6 only for building the packaged app
+- Windows 10 or newer
+- Python 3.11+ for development; tested with Python 3.14.6
+- PyQt6 6.11.0 for development
+- PyInstaller 6.22.3 and Inno Setup 6 only for building the packaged app
 
-See `requirements.txt` for the exact pinned dependency. Everything else the app uses (`sqlite3`, `winreg`, `logging`, `threading`) is part of the Python standard library — no extra installs needed for logging, startup registration, or the dashboard bridge.
+Pinned dependencies are in `requirements.txt` and `requirements-dev.txt`.
+Everything else the app uses (`sqlite3`, `winreg`, `logging`, `threading`) is in
+the Python standard library.

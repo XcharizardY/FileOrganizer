@@ -13,9 +13,36 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=[
+        "PyQt6.QtBluetooth",
+        "PyQt6.QtMultimedia",
+        "PyQt6.QtMultimediaWidgets",
+        "PyQt6.QtNfc",
+        "PyQt6.QtNetwork",
+        "PyQt6.QtPdf",
+        "PyQt6.QtPdfWidgets",
+        "PyQt6.QtPositioning",
+        "PyQt6.QtQml",
+        "PyQt6.QtQuick",
+        "PyQt6.QtQuickWidgets",
+        "PyQt6.QtSensors",
+        "PyQt6.QtSerialPort",
+        "PyQt6.QtSql",
+        "PyQt6.QtTest",
+        "PyQt6.QtWebChannel",
+        "PyQt6.QtWebEngineCore",
+        "PyQt6.QtWebEngineWidgets",
+    ],
     noarchive=False,
 )
+
+# Translation catalogs account for a large part of the bundle and are not
+# needed by this English-only tray application.
+a.datas = [
+    item
+    for item in a.datas
+    if "translations" not in item[0].replace("\\", "/").lower()
+]
 
 pyz = PYZ(a.pure)
 

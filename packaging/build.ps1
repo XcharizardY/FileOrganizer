@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [switch]$Installer
+    [switch]$Installer,
+    [switch]$SkipChecks
 )
 
 $ErrorActionPreference = "Stop"
@@ -8,6 +9,20 @@ $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 
 try {
+    if (-not $SkipChecks) {
+        Write-Host "Running tests..."
+        python -m pytest -q
+        if ($LASTEXITCODE -ne 0) {
+            throw "Tests failed with exit code $LASTEXITCODE"
+        }
+
+        Write-Host "Running Ruff..."
+        python -m ruff check src tests
+        if ($LASTEXITCODE -ne 0) {
+            throw "Ruff failed with exit code $LASTEXITCODE"
+        }
+    }
+
     Write-Host "Building FileOrganizerStealth with PyInstaller..."
     python -m PyInstaller --noconfirm --clean --distpath dist --workpath build packaging\FileOrganizerStealth.spec
     if ($LASTEXITCODE -ne 0) {

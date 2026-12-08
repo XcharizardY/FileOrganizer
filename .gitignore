@@ -220,3 +220,7 @@ __marimo__/
 
 # FileOrganizerStealth local move history
 history.db*
+
+# Local user configuration (copy config.example.json to config.json if needed)
+config.json
+config.json.bak
