@@ -71,21 +71,35 @@ def migrate_file(source: str | os.PathLike, destination: str | os.PathLike) -> b
 
 
 def migrate_legacy_data(legacy_root: str | os.PathLike | None = None) -> list[str]:
-    """Copy project-root config/history files into the app data directory.
+    """Copy project-root config/history files into the app data directory once.
 
     Returns the names of the files that were migrated. The originals are
-    left untouched so a user can inspect or remove them manually.
+    left untouched so a user can inspect or remove them manually. A marker in
+    the app data directory prevents a later source run from silently
+    restoring an old repository copy after the user deletes their AppData
+    config.
     """
     root = Path(legacy_root) if legacy_root is not None else project_root()
+    data_dir = app_data_dir()
+    marker = data_dir / ".legacy-migration-complete"
+    if marker.exists():
+        return []
+
     migrated: list[str] = []
 
     for name in ("config.json", "history.db"):
-        if migrate_file(root / name, app_data_dir() / name):
+        if migrate_file(root / name, data_dir / name):
             migrated.append(name)
 
     if "history.db" in migrated:
         for name in ("history.db-wal", "history.db-shm"):
-            if migrate_file(root / name, app_data_dir() / name):
+            if migrate_file(root / name, data_dir / name):
                 migrated.append(name)
+
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    except OSError:
+        pass
 
     return migrated

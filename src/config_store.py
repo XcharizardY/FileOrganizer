@@ -1,26 +1,42 @@
 """Versioned configuration for FileOrganizerStealth.
 
-The config file lives next to the application for now. Keeping the schema in
-one typed object makes it much harder for a malformed or older config file to
-crash the watcher, and gives us a place to add future settings without growing
-the parameter lists in the UI and watcher.
+The config file lives in %APPDATA%\\FileOrganizerStealth. Keeping the schema
+in one typed object makes it much harder for a malformed or older config file
+to crash the watcher, and gives us a place to add future settings without
+growing the parameter lists in the UI and watcher.
+
+Paths are expanded and normalized once, when they are loaded. That guarantees
+the settings dialog validates the same absolute path the sorter later uses.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import shutil
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from destination_safety import normalize_path
 from logger_setup import get_logger
 
 logger = get_logger()
 
-CONFIG_VERSION = 2
+CONFIG_VERSION = 3
 DEFAULT_IGNORE_PATTERNS = ["desktop.ini", "Thumbs.db", "~$*", ".DS_Store"]
 DUPLICATE_POLICIES = ("rename", "skip", "overwrite")
 DEFAULT_MIN_FILE_AGE_SECONDS = 10
+
+_LOAD_WARNING = ""
+
+
+def consume_load_warning() -> str:
+    """Return and clear the most recent config-load warning (for the tray)."""
+    global _LOAD_WARNING
+    warning = _LOAD_WARNING
+    _LOAD_WARNING = ""
+    return warning
 
 
 def _as_bool(value: Any, default: bool) -> bool:
@@ -36,9 +52,19 @@ def _as_bool(value: Any, default: bool) -> bool:
 def _as_age(value: Any, default: int) -> int:
     try:
         age = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return max(0, min(300, age))
+
+
+def _normalized_paths(values: Any) -> list[str]:
+    if not isinstance(values, list):
+        return []
+    cleaned = []
+    for value in values:
+        if isinstance(value, str) and value.strip():
+            cleaned.append(normalize_path(value))
+    return list(dict.fromkeys(cleaned))
 
 
 @dataclass
@@ -53,6 +79,7 @@ class AppConfig:
     ignore_patterns: list[str] = field(default_factory=lambda: list(DEFAULT_IGNORE_PATTERNS))
     ignore_hidden: bool = True
     min_file_age_seconds: int = DEFAULT_MIN_FILE_AGE_SECONDS
+    previewed_watch_folders: list[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: Any) -> AppConfig:
@@ -64,16 +91,12 @@ class AppConfig:
             watch_folders = []
         if not watch_folders and isinstance(data.get("target_folder"), str):
             watch_folders = [data["target_folder"]]
-        watch_folders = list(dict.fromkeys(
-            folder.strip()
-            for folder in watch_folders
-            if isinstance(folder, str) and folder.strip()
-        ))
+        watch_folders = _normalized_paths(watch_folders)
 
         routing_map = data.get("routing_map", {})
         if isinstance(routing_map, dict):
             routing_map = {
-                category: path.strip()
+                category: normalize_path(path)
                 for category, path in routing_map.items()
                 if isinstance(category, str)
                 and isinstance(path, str)
@@ -84,6 +107,10 @@ class AppConfig:
 
         dashboard_db_path = data.get("dashboard_db_path", "")
         if not isinstance(dashboard_db_path, str):
+            dashboard_db_path = ""
+        elif dashboard_db_path.strip():
+            dashboard_db_path = normalize_path(dashboard_db_path)
+        else:
             dashboard_db_path = ""
 
         duplicate_policy = data.get("duplicate_policy", "rename")
@@ -114,27 +141,56 @@ class AppConfig:
                 data.get("min_file_age_seconds"),
                 DEFAULT_MIN_FILE_AGE_SECONDS,
             ),
+            previewed_watch_folders=_normalized_paths(
+                data.get("previewed_watch_folders", [])
+            ),
         )
 
     def to_dict(self) -> dict:
         return asdict(self)
 
 
+def _back_up_corrupt_config(path: str) -> None:
+    backup = f"{path}.bak"
+    try:
+        if not os.path.exists(backup):
+            shutil.copy2(path, backup)
+            logger.warning(f"Saved a copy of the unreadable config to '{backup}'")
+        else:
+            logger.warning(
+                f"Unreadable config found; existing backup '{backup}' was kept"
+            )
+    except OSError as e:
+        logger.error(f"Could not back up unreadable config '{path}': {e}")
+
+
 def load_config(path: str | os.PathLike) -> AppConfig:
     """Load and validate a config file, returning defaults if it is unusable."""
+    global _LOAD_WARNING
     path = os.fspath(path)
     if not os.path.exists(path):
         return AppConfig()
 
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        # utf-8-sig accepts both plain UTF-8 and files saved with a BOM.
+        with open(path, encoding="utf-8-sig") as f:
             data = json.load(f)
     except (OSError, ValueError) as e:
         logger.warning(f"Could not read config '{path}': {e}")
+        _back_up_corrupt_config(path)
+        _LOAD_WARNING = (
+            f"Your settings file could not be read and was reset to defaults. "
+            f"A backup was kept at {path}.bak"
+        )
         return AppConfig()
 
     if not isinstance(data, dict):
         logger.warning(f"Ignoring config '{path}': expected a JSON object")
+        _back_up_corrupt_config(path)
+        _LOAD_WARNING = (
+            "Your settings file did not contain a JSON object and was reset "
+            f"to defaults. A backup was kept at {path}.bak"
+        )
         return AppConfig()
 
     if data.get("config_version", 1) != CONFIG_VERSION:
@@ -159,7 +215,5 @@ def save_config(path: str | os.PathLike, config: AppConfig) -> None:
         os.replace(tmp_path, path)
     finally:
         if os.path.exists(tmp_path):
-            try:
+            with contextlib.suppress(OSError):
                 os.remove(tmp_path)
-            except OSError:
-                pass

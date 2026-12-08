@@ -86,7 +86,36 @@ def test_log_document_inserts_new_row(tmp_path):
 
 def test_missing_projects_table_is_handled_gracefully(tmp_path):
     db_path = tmp_path / "empty.db"
+    db_path.write_bytes(b"")
     bridge = DashboardBridge(str(db_path))
 
     assert bridge.get_active_projects() == []
     assert _table_exists(db_path, "project_documents")
+
+
+def test_missing_database_file_is_not_created(tmp_path):
+    db_path = tmp_path / "typo.db"
+
+    try:
+        DashboardBridge(str(db_path))
+    except FileNotFoundError:
+        pass
+    else:
+        raise AssertionError("Expected a missing dashboard database to be rejected")
+
+    assert not db_path.exists()
+
+
+def test_null_project_status_is_treated_as_active(tmp_path):
+    db_path = tmp_path / "freelance.db"
+    _create_dashboard_db(db_path)
+    conn = sqlite3.connect(db_path)
+    conn.execute("INSERT INTO projects (id, name, client_id, status) VALUES (4, 'Nullable', 1, NULL)")
+    conn.commit()
+    conn.close()
+
+    bridge = DashboardBridge(str(db_path))
+
+    assert "Nullable" in {
+        project["project_name"] for project in bridge.get_active_projects()
+    }

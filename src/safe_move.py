@@ -1,0 +1,175 @@
+"""Move files without ever overwriting an existing destination.
+
+``shutil.move`` is deliberately not used for organizing: on Windows it falls
+back to copy-then-delete, and if the delete fails both copies remain. It also
+overwrites an existing destination when the source lives on another volume.
+These helpers instead create the destination exclusively, verify the copy,
+and remove the source only after the destination is safely in place.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import errno
+import os
+import shutil
+import tempfile
+
+from logger_setup import get_logger
+
+logger = get_logger()
+
+# Windows still fails many operations for paths at or beyond MAX_PATH unless
+# long-path support is explicitly enabled. Detect it up front so the caller
+# can report a permanent failure instead of retrying forever.
+MAX_WINDOWS_PATH = 260
+
+
+class PermanentMoveError(OSError):
+    """A move that will not succeed by simply retrying (e.g. path too long)."""
+
+
+def _checked_path(path: str | os.PathLike) -> str:
+    value = os.fspath(path)
+    if (
+        os.name == "nt"
+        and len(value) >= MAX_WINDOWS_PATH
+        and not value.startswith("\\\\?\\")
+    ):
+        raise PermanentMoveError(
+            f"Path is too long for Windows ({len(value)} characters): "
+            f"{value}"
+        )
+    return value
+
+
+def _ensure_absent(destination: str) -> None:
+    if os.path.lexists(destination):
+        raise FileExistsError(errno.EEXIST, "Destination already exists", destination)
+
+
+def _same_volume(source: str, destination: str) -> bool:
+    try:
+        return os.stat(source).st_dev == os.stat(os.path.dirname(destination)).st_dev
+    except OSError:
+        return False
+
+
+def _link_or_rename_exclusive(source: str, destination: str) -> None:
+    """Atomically create ``destination`` from ``source``, failing if it exists.
+
+    Windows ``os.rename`` already refuses an existing destination. POSIX
+    ``os.rename`` overwrites, so a hard link is used there instead. The link
+    is removed by the caller once the destination has been created.
+    """
+    if os.name == "nt":
+        os.rename(source, destination)
+        return
+
+    try:
+        os.link(source, destination)
+    except OSError as error:
+        if error.errno in {
+            errno.EXDEV,
+            errno.EPERM,
+            errno.EMLINK,
+            errno.ENOTSUP,
+            errno.EOPNOTSUPP,
+        }:
+            raise
+        raise
+    os.unlink(source)
+
+
+def _copy_to_temp(source: str, destination: str) -> str:
+    """Copy the source into a temporary file beside the destination."""
+    parent = os.path.dirname(destination) or "."
+    handle, temp_path = tempfile.mkstemp(
+        prefix=".fileorganizer-", suffix=".tmp", dir=parent
+    )
+    try:
+        with open(source, "rb") as source_handle, os.fdopen(
+            handle, "wb"
+        ) as temp_handle:
+            shutil.copyfileobj(source_handle, temp_handle, length=1024 * 1024)
+            temp_handle.flush()
+            os.fsync(temp_handle.fileno())
+
+        source_size = os.path.getsize(source)
+        copied_size = os.path.getsize(temp_path)
+        if source_size != copied_size:
+            raise OSError(
+                errno.EIO,
+                f"Copy verification failed ({copied_size} of {source_size} bytes)",
+                destination,
+            )
+
+        try:
+            shutil.copystat(source, temp_path)
+        except OSError as error:
+            # Metadata is nice to preserve but not worth failing the move.
+            logger.debug(f"Could not copy metadata for '{source}': {error}")
+
+        return temp_path
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(handle)
+        with contextlib.suppress(OSError):
+            os.unlink(temp_path)
+        raise
+
+
+def _move_across_volumes(source: str, destination: str) -> None:
+    _ensure_absent(destination)
+    temp_path = _copy_to_temp(source, destination)
+    destination_created = False
+    try:
+        _link_or_rename_exclusive(temp_path, destination)
+        destination_created = True
+    finally:
+        if os.path.exists(temp_path):
+            with contextlib.suppress(OSError):
+                os.unlink(temp_path)
+
+    try:
+        os.unlink(source)
+    except OSError:
+        # The source could not be removed. Leaving both copies is exactly the
+        # duplicate-copy bug this module exists to prevent, so remove the new
+        # copy (the source is still intact) and report the failure.
+        if destination_created:
+            try:
+                os.unlink(destination)
+            except OSError as cleanup_error:
+                logger.error(
+                    f"Could not remove duplicate destination '{destination}' "
+                    f"after source deletion failed: {cleanup_error}"
+                )
+        raise
+
+
+def move_no_overwrite(source: str | os.PathLike, destination: str | os.PathLike) -> None:
+    """Move ``source`` to ``destination``, failing if the destination exists."""
+    source_path = _checked_path(source)
+    destination_path = _checked_path(destination)
+    _ensure_absent(destination_path)
+
+    if _same_volume(source_path, destination_path):
+        try:
+            _link_or_rename_exclusive(source_path, destination_path)
+            return
+        except OSError as error:
+            if error.errno not in {
+                errno.EXDEV,
+                errno.EPERM,
+                errno.EMLINK,
+                errno.ENOTSUP,
+                errno.EOPNOTSUPP,
+            }:
+                raise
+            logger.debug(
+                f"Falling back to copy for '{source_path}' -> "
+                f"'{destination_path}': {error}"
+            )
+
+    _move_across_volumes(source_path, destination_path)

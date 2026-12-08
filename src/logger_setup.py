@@ -6,6 +6,7 @@ print() output goes nowhere. This configures a single rotating log file
 that every module imports and writes to instead.
 """
 
+import contextlib
 import logging
 import os
 from logging.handlers import RotatingFileHandler
@@ -39,13 +40,11 @@ def get_logger() -> logging.Logger:
         # Copy an existing project-root log into AppData the first time the
         # packaged app runs. Tests override LOG_PATH, so they skip this.
         if LOG_PATH == DEFAULT_LOG_PATH:
-            try:
+            with contextlib.suppress(OSError):
                 migrate_file(
                     os.path.join(PROJECT_ROOT, "stealth_organizer.log"),
                     LOG_PATH,
                 )
-            except OSError:
-                pass
 
         Path(LOG_PATH).parent.mkdir(parents=True, exist_ok=True)
         # 2MB x 3 backups keeps this from growing unbounded on a machine

@@ -53,7 +53,7 @@ def test_sort_by_extension_uses_chronological_folder_and_unique_name(tmp_path):
     stamp = datetime.datetime(2024, 3, 15, 12, 0).timestamp()
     os.utime(source, (stamp, stamp))
 
-    target_dir = docs / "PDF" / "2024" / "March"
+    target_dir = docs / "PDF" / "2024" / "03-March"
     target_dir.mkdir(parents=True)
     (target_dir / "report.pdf").write_text("old", encoding="utf-8")
 
@@ -79,25 +79,28 @@ def test_move_failure_does_not_abort_other_files(tmp_path, monkeypatch):
         path.write_text("demo", encoding="utf-8")
         _age_file(path)
 
-    real_move = ai_sorter.shutil.move
+    real_move = ai_sorter.move_no_overwrite
 
     def flaky_move(source, destination):
         if Path(source).name == "bad.pdf":
             raise OSError("file is locked")
         return real_move(source, destination)
 
-    monkeypatch.setattr(ai_sorter.shutil, "move", flaky_move)
+    monkeypatch.setattr(ai_sorter, "move_no_overwrite", flaky_move)
+    errors = []
 
     actions = sort_folder(
         downloads,
         use_chronological=False,
         routing_map={"Documents": str(docs)},
         sort_by_extension=False,
+        on_error=lambda path, error: errors.append((Path(path).name, str(error))),
     )
 
     assert [action["filename"] for action in actions] == ["good.pdf"]
     assert (downloads / "bad.pdf").is_file()
     assert (docs / "good.pdf").is_file()
+    assert errors == [("bad.pdf", "file is locked")]
 
 
 def test_resolve_metadata_matches_whole_words_and_document_type():
@@ -151,7 +154,7 @@ def test_duplicate_policy_skip_keeps_existing_file(tmp_path):
     assert source.read_text(encoding="utf-8") == "new"
 
 
-def test_duplicate_policy_overwrite_replaces_destination(tmp_path):
+def test_duplicate_policy_overwrite_keeps_a_recoverable_backup(tmp_path):
     downloads = tmp_path / "Downloads"
     downloads.mkdir()
     docs = tmp_path / "Docs"
@@ -170,7 +173,9 @@ def test_duplicate_policy_overwrite_replaces_destination(tmp_path):
     assert len(actions) == 1
     assert not source.exists()
     assert existing.read_text(encoding="utf-8") == "new"
-    assert [path.name for path in docs.iterdir()] == ["report.pdf"]
+    backup = Path(actions[0]["backup_path"])
+    assert backup.is_file()
+    assert backup.read_text(encoding="utf-8") == "old"
 
 
 def test_ignore_patterns_keep_matching_files_in_place(tmp_path):
@@ -226,28 +231,41 @@ def test_hidden_files_can_be_sorted_when_enabled(tmp_path):
     assert (docs / ".secret.pdf").is_file()
 
 
-def test_app_files_are_protected(tmp_path):
+def test_only_exact_app_owned_files_are_protected(tmp_path, monkeypatch):
+    appdata = tmp_path / "AppData"
+    project = tmp_path / "Project"
+    appdata.mkdir()
+    project.mkdir()
+    monkeypatch.setattr(ai_sorter, "app_data_dir", lambda: appdata)
+    monkeypatch.setattr(ai_sorter, "project_root", lambda: project)
+
+    for name in ("config.json", "history.db", "stealth_organizer.log"):
+        _aged_file(appdata, name)
+        _aged_file(project, name)
+    _aged_file(project, "stealth_organizer.log.1")
+
+    assert sort_folder(
+        appdata,
+        use_chronological=False,
+        routing_map={"Code": str(tmp_path / "Docs")},
+        min_file_age_seconds=0,
+    ) == []
+
     downloads = tmp_path / "Downloads"
     downloads.mkdir()
     docs = tmp_path / "Docs"
-    protected = [
-        "config.json",
-        "history.db",
-        "stealth_organizer.log",
-        "stealth_organizer.log.1",
-    ]
-    for name in protected:
-        _aged_file(downloads, name)
-
+    _aged_file(downloads, "config.json")
+    _aged_file(downloads, "history.db")
     actions = sort_folder(
         downloads,
         use_chronological=False,
-        routing_map={"Documents": str(docs), "Code": str(docs)},
+        routing_map={"Code": str(docs), "Documents": str(docs)},
         min_file_age_seconds=0,
     )
 
-    assert actions == []
-    assert all((downloads / name).is_file() for name in protected)
+    assert {action["filename"] for action in actions} == {
+        "config.json", "history.db"
+    }
 
 
 def test_new_files_wait_for_settle_window(tmp_path):
@@ -308,3 +326,196 @@ def test_symlinks_are_skipped(tmp_path):
     assert actions == []
     assert link.is_symlink()
     assert not (docs / "link.pdf").exists()
+
+
+def test_on_moved_callback_receives_each_action(tmp_path):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    docs = tmp_path / "Docs"
+    for name in ("a.pdf", "b.pdf"):
+        _aged_file(downloads, name)
+    seen = []
+
+    sort_folder(
+        downloads,
+        use_chronological=False,
+        routing_map={"Documents": str(docs)},
+        on_moved=seen.append,
+    )
+
+    assert {item["filename"] for item in seen} == {"a.pdf", "b.pdf"}
+    assert all(Path(item["dest_path"]).is_file() for item in seen)
+
+
+def test_on_moved_failure_does_not_stop_later_files(tmp_path):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    docs = tmp_path / "Docs"
+    for name in ("a.pdf", "b.pdf"):
+        _aged_file(downloads, name)
+    seen = []
+
+    def failing_callback(data):
+        if data["filename"] == "a.pdf":
+            raise RuntimeError("history database unavailable")
+        seen.append(data["filename"])
+
+    actions = sort_folder(
+        downloads,
+        use_chronological=False,
+        routing_map={"Documents": str(docs)},
+        on_moved=failing_callback,
+    )
+
+    assert {action["filename"] for action in actions} == {"a.pdf", "b.pdf"}
+    assert (docs / "a.pdf").is_file()
+    assert (docs / "b.pdf").is_file()
+    assert seen == ["b.pdf"]
+
+
+def test_should_attempt_can_skip_files(tmp_path):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    docs = tmp_path / "Docs"
+    source = _aged_file(downloads, "report.pdf")
+    checked = []
+
+    actions = sort_folder(
+        downloads,
+        use_chronological=False,
+        routing_map={"Documents": str(docs)},
+        should_attempt=lambda path: checked.append(path) or False,
+    )
+
+    assert actions == []
+    assert checked == [str(source)]
+    assert source.is_file()
+    assert not docs.exists()
+
+def test_compound_suffix_is_preserved_when_renaming(tmp_path):
+    source = tmp_path / "archive.tar.gz"
+    source.write_text("source", encoding="utf-8")
+    target_dir = tmp_path / "out"
+    target_dir.mkdir()
+    (target_dir / "archive.tar.gz").write_text("1", encoding="utf-8")
+    (target_dir / "archive (1).tar.gz").write_text("2", encoding="utf-8")
+
+    assert get_unique_path(target_dir, source) == target_dir / "archive (2).tar.gz"
+
+
+def test_partial_download_sibling_blocks_move(tmp_path):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    docs = tmp_path / "Docs"
+    source = _aged_file(downloads, "report.pdf")
+    (downloads / "report.pdf.crdownload").write_text("partial", encoding="utf-8")
+
+    actions = sort_folder(
+        downloads,
+        use_chronological=False,
+        routing_map={"Documents": str(docs)},
+        min_file_age_seconds=0,
+    )
+
+    assert actions == []
+    assert source.is_file()
+
+
+def test_reserved_extension_folder_name_is_sanitized(tmp_path):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    source = downloads / "legacy.con"
+    source.write_text("demo", encoding="utf-8")
+    _age_file(source)
+
+    actions = sort_folder(
+        downloads,
+        use_chronological=False,
+        sort_by_extension=True,
+        min_file_age_seconds=0,
+    )
+
+    assert len(actions) == 1
+    assert Path(actions[0]["dest_path"]).parent.name == "_CON"
+
+
+def test_dry_run_previews_without_moving_files(tmp_path):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    docs = tmp_path / "Docs"
+    source = _aged_file(downloads, "report.pdf")
+
+    actions = sort_folder(
+        downloads,
+        use_chronological=False,
+        routing_map={"Documents": str(docs)},
+        min_file_age_seconds=0,
+        dry_run=True,
+    )
+
+    assert len(actions) == 1
+    assert actions[0]["dest_path"] == str(docs / "report.pdf")
+    assert source.is_file()
+    assert not docs.exists()
+
+
+def test_rename_policy_recovers_when_destination_appears_mid_move(tmp_path, monkeypatch):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    docs = tmp_path / "Docs"
+    _aged_file(downloads, "report.pdf")
+    real_move = ai_sorter.move_no_overwrite
+    raced = {"done": False}
+
+    def racing_move(source_path, destination_path):
+        if not raced["done"]:
+            raced["done"] = True
+            Path(destination_path).write_text("raced", encoding="utf-8")
+            raise FileExistsError("destination appeared")
+        return real_move(source_path, destination_path)
+
+    monkeypatch.setattr(ai_sorter, "move_no_overwrite", racing_move)
+
+    actions = sort_folder(
+        downloads,
+        use_chronological=False,
+        routing_map={"Documents": str(docs)},
+        min_file_age_seconds=0,
+    )
+
+    assert len(actions) == 1
+    assert Path(actions[0]["dest_path"]).name == "report (1).pdf"
+    assert (docs / "report (1).pdf").read_text(encoding="utf-8") == "demo"
+
+
+def test_document_types_use_whole_tokens():
+    assert resolve_metadata("calendar.pdf", [])[0] == "GENERAL"
+    assert resolve_metadata("agenda.pdf", [])[0] == "GENERAL"
+    assert resolve_metadata("billboard.png", [])[0] == "GENERAL"
+    assert resolve_metadata("logout.txt", [])[0] == "GENERAL"
+    assert resolve_metadata("designation.pdf", [])[0] == "GENERAL"
+    assert resolve_metadata("invoice.pdf", [])[0] == "INVOICE"
+
+
+def test_underscores_are_project_match_boundaries():
+    projects = [
+        {"project_id": 1, "project_name": "Acme", "client_id": 2, "client_name": "Bob"},
+    ]
+
+    assert resolve_metadata("Acme_Invoice_001.pdf", projects) == (
+        "INVOICE", 1, 2, "Acme"
+    )
+
+
+def test_ambiguous_client_match_is_left_unassigned():
+    projects = [
+        {"project_id": 1, "project_name": "One", "client_id": 2, "client_name": "Bob"},
+        {"project_id": 2, "project_name": "Two", "client_id": 2, "client_name": "Bob"},
+    ]
+
+    assert resolve_metadata("Bob invoice.pdf", projects) == (
+        "INVOICE", None, None, None
+    )
+    assert resolve_metadata("Two invoice.pdf", projects) == (
+        "INVOICE", 2, 2, "Two"
+    )

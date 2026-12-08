@@ -54,18 +54,35 @@ def _launch_command(main_py_path: str) -> str:
     return f'"{exe_to_use}" "{main_py_path}"'
 
 
-def is_startup_enabled() -> bool:
+def startup_command() -> str | None:
+    """Return the command currently stored in the Run key, if any."""
+    if not _WINREG_AVAILABLE:
+        return None
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_READ
+        ) as key:
+            value, _value_type = winreg.QueryValueEx(key, APP_NAME)
+            return str(value)
+    except OSError:
+        return None
+
+
+def is_startup_enabled(expected_target: str | None = None) -> bool:
     """Reads the actual registry state (source of truth) rather than any
     locally cached flag, since the user could remove the entry manually
-    via msconfig/Task Manager's Startup tab without the app knowing."""
-    if not _WINREG_AVAILABLE:
+    via msconfig/Task Manager's Startup tab without the app knowing.
+
+    When ``expected_target`` is given, an entry pointing at a different copy
+    (for example a source run after the installed build registered itself) is
+    reported as stale instead of enabled.
+    """
+    command = startup_command()
+    if command is None:
         return False
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_READ) as key:
-            winreg.QueryValueEx(key, APP_NAME)
-            return True
-    except OSError:
-        return False
+    if expected_target is None:
+        return True
+    return command == _launch_command(expected_target)
 
 
 def enable_startup(main_py_path: str) -> bool:

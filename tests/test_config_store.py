@@ -1,9 +1,11 @@
 import json
+from pathlib import Path
 
 from config_store import (
     CONFIG_VERSION,
     DEFAULT_IGNORE_PATTERNS,
     AppConfig,
+    consume_load_warning,
     load_config,
     save_config,
 )
@@ -34,7 +36,7 @@ def test_legacy_target_folder_is_migrated(tmp_path):
 
     config = load_config(config_path)
 
-    assert config.watch_folders == ["C:/Downloads"]
+    assert config.watch_folders == [str(Path("C:/Downloads"))]
     assert config.config_version == CONFIG_VERSION
 
 
@@ -57,9 +59,9 @@ def test_malformed_values_are_sanitized(tmp_path):
 
     config = load_config(config_path)
 
-    assert config.watch_folders == ["C:/Downloads"]
+    assert config.watch_folders == [str(Path("C:/Downloads"))]
     assert config.use_chronological is False
-    assert config.routing_map == {"Documents": "C:/Docs"}
+    assert config.routing_map == {"Documents": str(Path("C:/Docs"))}
     assert config.sort_by_extension is True
     assert config.dashboard_db_path == ""
     assert config.duplicate_policy == "rename"
@@ -103,3 +105,38 @@ def test_saved_config_contains_version_and_new_defaults(tmp_path):
     assert data["duplicate_policy"] == "rename"
     assert data["ignore_hidden"] is True
     assert data["min_file_age_seconds"] == 10
+
+def test_utf8_bom_is_accepted(tmp_path):
+    config_path = tmp_path / "config.json"
+    config_path.write_bytes(
+        '\ufeff{"watch_folders": ["C:/Downloads"], "min_file_age_seconds": 0}'.encode("utf-8")
+    )
+
+    config = load_config(config_path)
+
+    assert config.watch_folders == [str(Path("C:/Downloads"))]
+    assert config.min_file_age_seconds == 0
+
+
+def test_infinite_age_is_sanitized(tmp_path):
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        '{"min_file_age_seconds": 1e999}',
+        encoding="utf-8",
+    )
+
+    config = load_config(config_path)
+
+    assert config.min_file_age_seconds == 10
+
+
+def test_corrupt_config_is_backed_up_and_warns(tmp_path):
+    config_path = tmp_path / "config.json"
+    config_path.write_text("{not valid json", encoding="utf-8")
+
+    config = load_config(config_path)
+
+    assert config == AppConfig()
+    assert (tmp_path / "config.json.bak").read_text(encoding="utf-8") == "{not valid json"
+    assert "could not be read" in consume_load_warning().lower()
+    assert consume_load_warning() == ""

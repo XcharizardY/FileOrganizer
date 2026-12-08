@@ -2,15 +2,16 @@
 DashboardBridge - shared SQLite bridge between FileOrganizerStealth (Python)
 and FreelanceDashboard (JavaFX).
 
-Both apps read/write the same freelance.db, so this module configures WAL
-mode for concurrent access and exposes the two operations the organizer
-needs: reading active projects/clients (to match filenames against) and
-logging a routed file so the JavaFX dashboard can pick it up.
+The bridge only opens an existing dashboard database. It never creates a new
+empty database for a mistyped path, and it leaves the dashboard's journal mode
+alone; the JavaFX app owns that database's concurrency settings.
 """
 
+from __future__ import annotations
+
+import os
 import sqlite3
 from contextlib import closing
-from typing import List, Dict, Optional
 
 from logger_setup import get_logger
 
@@ -36,16 +37,19 @@ CREATE TABLE IF NOT EXISTS project_documents (
 class DashboardBridge:
     def __init__(self, db_path: str):
         self.db_path = db_path
+        if db_path != ":memory:" and not os.path.isfile(db_path):
+            raise FileNotFoundError(
+                f"Dashboard database does not exist: {db_path}"
+            )
         self._ensure_schema()
 
     def _get_connection(self) -> sqlite3.Connection:
         # 10s timeout lets Python wait if the JavaFX app is mid-write.
         conn = sqlite3.connect(self.db_path, timeout=10.0)
         try:
-            conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA busy_timeout = 5000;")
             conn.row_factory = sqlite3.Row
-        except Exception:
+        except sqlite3.Error:
             conn.close()
             raise
         return conn
@@ -55,10 +59,10 @@ class DashboardBridge:
             with closing(self._get_connection()) as conn:
                 conn.executescript(SCHEMA)
                 conn.commit()
-        except Exception as e:
+        except sqlite3.Error as e:
             logger.error(f"Failed to ensure schema: {e}")
 
-    def get_active_projects(self) -> List[Dict]:
+    def get_active_projects(self) -> list[dict]:
         """Fetch active projects + client names to match against filenames."""
         try:
             with closing(self._get_connection()) as conn:
@@ -68,24 +72,57 @@ class DashboardBridge:
                            c.id AS client_id, c.name AS client_name
                     FROM projects p
                     LEFT JOIN clients c ON p.client_id = c.id
-                    WHERE p.status != 'Completed'
+                    WHERE COALESCE(p.status, '') != 'Completed'
                 """
                 return [dict(row) for row in cursor.execute(query).fetchall()]
-        except Exception as e:
+        except sqlite3.Error as e:
             logger.error(f"Failed to fetch active projects: {e}")
             return []
 
-    def log_document(self, project_id: Optional[int], client_id: Optional[int],
-                      file_name: str, dest_path: str, category: str,
-                      file_type: Optional[str] = None) -> None:
+    def log_document(
+        self,
+        project_id: int | None,
+        client_id: int | None,
+        file_name: str,
+        dest_path: str,
+        category: str,
+        file_type: str | None = None,
+    ) -> None:
         """Insert a routed-file record for the JavaFX dashboard to consume."""
         try:
             with closing(self._get_connection()) as conn:
-                conn.execute("""
+                conn.execute(
+                    """
                     INSERT INTO project_documents
-                    (project_id, client_id, file_name, file_path, file_type, category, status)
+                    (project_id, client_id, file_name, file_path, file_type,
+                     category, status)
                     VALUES (?, ?, ?, ?, ?, ?, 'NEW')
-                """, (project_id, client_id, file_name, dest_path, file_type, category))
+                    """,
+                    (
+                        project_id,
+                        client_id,
+                        file_name,
+                        dest_path,
+                        file_type,
+                        category,
+                    ),
+                )
                 conn.commit()
-        except Exception as e:
+        except sqlite3.Error as e:
             logger.error(f"Failed to log document '{file_name}': {e}")
+
+    def mark_restored(self, old_dest_path: str, new_source_path: str) -> None:
+        """Point the dashboard row at the restored file after an undo."""
+        try:
+            with closing(self._get_connection()) as conn:
+                conn.execute(
+                    """
+                    UPDATE project_documents
+                    SET file_path = ?, status = 'RESTORED'
+                    WHERE file_path = ?
+                    """,
+                    (new_source_path, old_dest_path),
+                )
+                conn.commit()
+        except sqlite3.Error as e:
+            logger.error(f"Failed to update restored document: {e}")
