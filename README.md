@@ -197,7 +197,7 @@ Notes:
 - `duplicate_policy` is `rename` (keep both), `skip` (leave the destination
   alone), or `overwrite` (move the old destination to a backup, then place the
   new file). Overwrite backups stay on disk and are recorded in history so undo
-  can restore them.
+  can restore them. A backup is removed when its history entry is pruned.
 - `ignore_patterns` are case-insensitive glob patterns matched against file
   names. `ignore_hidden` also skips Windows hidden/system files, dotfiles, and
   symlinks.
@@ -318,6 +318,11 @@ Unmatched personal files are not written to the shared database. The dashboard
 link is metadata only; it does not change where files physically land. Undo
 updates the matching dashboard row to `RESTORED` and points it at the restored
 path. Leave the field blank to run fully standalone.
+
+Because the dashboard owns its SQLite file, keep `freelance.db` outside
+cloud-synced folders when possible. Two applications writing a live database
+inside OneDrive can create sync conflicts even though the organizer leaves the
+journal mode alone.
 
 ---
 
