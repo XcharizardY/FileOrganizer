@@ -1,7 +1,8 @@
 from pathlib import Path
 
-from destination_safety import (
+from fileorganizer.destination_safety import (
     filter_routing_map,
+    filter_watch_folders,
     normalize_path,
     validate_destination,
     validate_watch_folder,
@@ -136,3 +137,18 @@ def test_valid_watch_folder_is_allowed(tmp_path):
     assert validate_watch_folder(
         str(watch), {"Documents": str(destination)}
     ) is None
+
+
+def test_filter_watch_folders_rejects_unsafe_and_overlapping_but_keeps_missing(tmp_path):
+    safe = tmp_path / "Downloads"
+    nested = safe / "Sub"
+    missing = tmp_path / "DisconnectedDrive"
+    nested.mkdir(parents=True)
+
+    valid, problems = filter_watch_folders(
+        [Path.cwd().anchor, str(safe), str(nested), str(missing)],
+        {"Documents": str(tmp_path / "Docs")},
+    )
+
+    assert valid == [str(safe), str(missing)]
+    assert len(problems) == 2

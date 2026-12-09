@@ -11,6 +11,7 @@ system tray and reports through tray notifications and a local log.
 
 - Watch multiple folders and route each file category to its own destination
 - Optional exact file-type folders (for example `PDF/`, `DOCX/`, `ZIP/`)
+- Optional custom extension rules (for example direct `.psd` files to Images)
 - Optional chronological sub-folders such as `2026/12-December`
 - Duplicate policies: rename the new file, skip it, or overwrite with a
   recoverable backup
@@ -67,6 +68,20 @@ files are copied into `%APPDATA%\FileOrganizerStealth` once. This migration is
 marked as complete so deleting the AppData copy later does not silently restore
 an old repository copy.
 
+### Project layout
+
+The application is a package under `src/fileorganizer`; `src/main.py` is a thin
+development and PyInstaller entry point. The package is split into:
+
+- `main.py`: single-instance guards, exception hooks, and Qt startup
+- `app.py`: tray lifecycle and the background watcher thread
+- `ui.py`: settings, preview, and scan dialogs
+- `ai_sorter.py`, `safe_move.py`, `config_store.py`, `history.py`, and the
+  supporting safety modules
+
+Tests import the package directly instead of relying on flat modules. Run them
+from the repository root with `python -m pytest -q`.
+
 ---
 
 ## First Scan of a New Folder
@@ -102,8 +117,8 @@ python -m pip install -r requirements-dev.txt
 powershell -ExecutionPolicy Bypass -File packaging\build.ps1
 ```
 
-The build runs the test suite and Ruff first. Use `-SkipChecks` only when you
-intentionally want to package without those checks.
+The build runs the test suite, Ruff, and mypy first. Use `-SkipChecks` only
+when you intentionally want to package without those checks.
 
 The executable is written to:
 
@@ -130,6 +145,11 @@ assets from the master PNG with:
 python packaging\generate_icons.py
 ```
 
+The executable is unsigned. Sign it with your organization's code-signing
+certificate before distributing it broadly; unsigned tray apps can trigger
+SmartScreen or antivirus prompts. The product is described as a quiet
+background organizer rather than a hidden or stealth tool.
+
 ---
 
 ## Running Tests
@@ -138,6 +158,7 @@ python packaging\generate_icons.py
 python -m pip install -r requirements-dev.txt
 python -m pytest -q
 python -m ruff check src tests
+python -m mypy
 ```
 
 The suite covers safe moves, sorting rules, duplicate handling, undo and
@@ -155,7 +176,7 @@ managed by the Settings dialog. A generic template is committed as
 
 ```json
 {
-    "config_version": 3,
+    "config_version": 5,
     "watch_folders": [
         "C:\\Users\\Example\\Downloads"
     ],
@@ -170,6 +191,10 @@ managed by the Settings dialog. A generic template is committed as
         "Videos": "C:\\Users\\Example\\Videos",
         "Audio": "C:\\Users\\Example\\Music"
     },
+    "extension_map": {
+        ".psd": "Images",
+        ".json": "Documents"
+    },
     "sort_by_extension": false,
     "dashboard_db_path": "",
     "duplicate_policy": "rename",
@@ -181,7 +206,8 @@ managed by the Settings dialog. A generic template is committed as
     ],
     "ignore_hidden": true,
     "min_file_age_seconds": 10,
-    "previewed_watch_folders": []
+    "previewed_watch_folders": [],
+    "paused": false
 }
 ```
 
@@ -190,6 +216,10 @@ Notes:
 - Paths are expanded (`~`, `%VAR%`) and stored as normalized absolute paths.
 - If a category is absent from `routing_map` or left blank in the UI, files of
   that category are sorted locally inside the watched folder.
+- `extension_map` adds or overrides file types. Keys are extensions (with or
+  without a leading dot) and values must be one of the categories in the
+  built-in table. The Settings dialog provides a **Custom File Types** editor
+  using one `extension = Category` rule per line.
 - `sort_by_extension` adds an exact file-type folder (for example `PDF`) to the
   selected destination, or creates it locally if no destination is set.
 - `use_chronological` adds `Year/MonthName` folders, for example
@@ -205,10 +235,16 @@ Notes:
   0–300 seconds. Zero disables the settle wait and stability check.
 - `previewed_watch_folders` is maintained by the first-scan preview. Removing a
   folder from `watch_folders` and adding it again keeps its preview decision.
+  Closing the preview with X or Escape cancels the decision and leaves the
+  folder un-previewed, so it is shown again later.
+- `paused` preserves the tray's Pause/Resume state across restarts and settings
+  changes.
 - Older config files are migrated on load. The legacy single-folder
   `target_folder` key is still accepted, and a UTF-8 BOM is tolerated.
 - A corrupt config is backed up as `config.json.bak` before defaults are
-  returned; the tray shows a warning.
+  returned; the tray shows a warning. If a backup already exists, a second
+  unreadable file is kept as `config.json.corrupt-*.bak` instead of replacing
+  the first one.
 
 ### Allowed locations
 
@@ -244,6 +280,11 @@ starts are skipped and reported in the tray instead of being used.
 Unknown extensions go to **Others**. Files with no extension at all are not
 organized because they are often system or configuration files; this is
 deliberate.
+
+Add or replace entries in Settings under **Custom File Types**. For example,
+`.psd = Images` routes Photoshop files with the image category. Invalid
+categories are rejected before the dialog saves, and the built-in table remains
+available for every extension you do not override.
 
 ### Incomplete downloads
 
@@ -323,6 +364,11 @@ Because the dashboard owns its SQLite file, keep `freelance.db` outside
 cloud-synced folders when possible. Two applications writing a live database
 inside OneDrive can create sync conflicts even though the organizer leaves the
 journal mode alone.
+
+The same applies to destinations: if a route points inside OneDrive, Dropbox,
+or another sync folder, that service will upload every organized file. Choose
+local destinations when that is not wanted. The organizer does not inspect or
+change your sync client.
 
 ---
 

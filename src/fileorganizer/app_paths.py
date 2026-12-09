@@ -19,7 +19,10 @@ LEGACY_DATA_FILES = ("config.json", "history.db", "history.db-wal", "history.db-
 
 
 def project_root() -> Path:
-    return Path(__file__).resolve().parents[1]
+    """Return the repository/install root that contains assets and src."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[2]
 
 
 def bundle_root() -> Path:
@@ -52,6 +55,16 @@ def history_path() -> Path:
 
 def log_path() -> Path:
     return app_data_dir() / "stealth_organizer.log"
+
+
+def crash_log_path() -> Path:
+    """Separate stream for faulthandler so log rotation is never blocked.
+
+    A long-lived append handle on the rotating log prevents Windows from
+    renaming it during rotation. Crash output therefore goes to its own file,
+    which is rotated once at startup.
+    """
+    return app_data_dir() / "stealth_organizer_crash.log"
 
 
 def resource_path(relative_path: str) -> str:

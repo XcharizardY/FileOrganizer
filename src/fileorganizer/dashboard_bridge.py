@@ -13,7 +13,7 @@ import os
 import sqlite3
 from contextlib import closing
 
-from logger_setup import get_logger
+from .logger_setup import get_logger
 
 logger = get_logger()
 
@@ -87,11 +87,11 @@ class DashboardBridge:
         dest_path: str,
         category: str,
         file_type: str | None = None,
-    ) -> None:
-        """Insert a routed-file record for the JavaFX dashboard to consume."""
+    ) -> int | None:
+        """Insert a routed-file record and return its row id."""
         try:
             with closing(self._get_connection()) as conn:
-                conn.execute(
+                cursor = conn.execute(
                     """
                     INSERT INTO project_documents
                     (project_id, client_id, file_name, file_path, file_type,
@@ -108,14 +108,38 @@ class DashboardBridge:
                     ),
                 )
                 conn.commit()
+                return int(cursor.lastrowid) if cursor.lastrowid else None
         except sqlite3.Error as e:
             logger.error(f"Failed to log document '{file_name}': {e}")
+            return None
 
-    def mark_restored(self, old_dest_path: str, new_source_path: str) -> None:
-        """Point the dashboard row at the restored file after an undo."""
+    def mark_restored(
+        self,
+        old_dest_path: str,
+        new_source_path: str,
+        row_id: int | None = None,
+    ) -> bool:
+        """Point the dashboard row at the restored file after an undo.
+
+        The move history stores the exact ``project_documents`` row id, so a
+        later move of a different file with the same path cannot be updated by
+        accident. The path-based fallback exists for older history rows.
+        """
         try:
             with closing(self._get_connection()) as conn:
-                conn.execute(
+                if row_id is not None:
+                    cursor = conn.execute(
+                        """
+                        UPDATE project_documents
+                        SET file_path = ?, status = 'RESTORED'
+                        WHERE id = ?
+                        """,
+                        (new_source_path, row_id),
+                    )
+                    if cursor.rowcount:
+                        conn.commit()
+                        return True
+                cursor = conn.execute(
                     """
                     UPDATE project_documents
                     SET file_path = ?, status = 'RESTORED'
@@ -124,5 +148,7 @@ class DashboardBridge:
                     (new_source_path, old_dest_path),
                 )
                 conn.commit()
+                return cursor.rowcount > 0
         except sqlite3.Error as e:
             logger.error(f"Failed to update restored document: {e}")
+            return False

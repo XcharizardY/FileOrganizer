@@ -8,18 +8,15 @@ that every module imports and writes to instead.
 
 import contextlib
 import logging
-import os
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from app_paths import log_path, migrate_file
+from .app_paths import log_path, migrate_file, project_root
 
-SRC_DIR = os.path.dirname(os.path.abspath(__file__))
-PROJECT_ROOT = os.path.dirname(SRC_DIR)
 DEFAULT_LOG_PATH = str(log_path())
 LOG_PATH = DEFAULT_LOG_PATH
 
-_logger = None
+_logger: logging.Logger | None = None
 
 
 def get_logger() -> logging.Logger:
@@ -42,7 +39,7 @@ def get_logger() -> logging.Logger:
         if LOG_PATH == DEFAULT_LOG_PATH:
             with contextlib.suppress(OSError):
                 migrate_file(
-                    os.path.join(PROJECT_ROOT, "stealth_organizer.log"),
+                    project_root() / "stealth_organizer.log",
                     LOG_PATH,
                 )
 

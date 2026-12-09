@@ -3,14 +3,54 @@ import os
 import time
 from pathlib import Path
 
-import ai_sorter
-from ai_sorter import get_unique_path, resolve_metadata, sort_folder
+import fileorganizer.ai_sorter as ai_sorter
+from fileorganizer.ai_sorter import get_unique_path, resolve_metadata, sort_folder
 
 
 def _age_file(path: Path, seconds: int = 3600) -> None:
     """Backdate a file so is_file_stable() doesn't wait a full second."""
     stamp = time.time() - seconds
     os.utime(path, (stamp, stamp))
+
+
+def test_custom_extension_map_overrides_builtin_categories(tmp_path):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    docs = tmp_path / "Docs"
+    source = downloads / "mockup.psd"
+    source.write_text("demo", encoding="utf-8")
+    _age_file(source)
+
+    actions = sort_folder(
+        downloads,
+        use_chronological=False,
+        routing_map={"Documents": str(docs)},
+        extension_map={".psd": "Documents", "json": "Documents"},
+    )
+
+    assert [action["filename"] for action in actions] == ["mockup.psd"]
+    assert (docs / "mockup.psd").is_file()
+    assert actions[0]["base_category"] == "Documents"
+
+
+def test_sort_by_extension_uses_custom_extension_folder(tmp_path):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    docs = tmp_path / "Docs"
+    source = downloads / "mockup.psd"
+    source.write_text("demo", encoding="utf-8")
+    _age_file(source)
+
+    actions = sort_folder(
+        downloads,
+        use_chronological=False,
+        routing_map={"Images": str(docs)},
+        extension_map={".psd": "Images"},
+        sort_by_extension=True,
+    )
+
+    assert (docs / "PSD" / "mockup.psd").is_file()
+    assert actions[0]["base_category"] == "Images"
 
 
 def test_sort_folder_routes_categories_and_ignores_junk(tmp_path):
@@ -403,6 +443,50 @@ def test_compound_suffix_is_preserved_when_renaming(tmp_path):
     assert get_unique_path(target_dir, source) == target_dir / "archive (2).tar.gz"
 
 
+def test_custom_compound_extension_is_routed_and_renamed(tmp_path):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    docs = tmp_path / "Docs"
+    docs.mkdir()
+    source = _aged_file(downloads, "archive.tar.gz")
+    (docs / "archive.tar.gz").write_text("existing", encoding="utf-8")
+
+    actions = sort_folder(
+        downloads,
+        use_chronological=False,
+        routing_map={"Documents": str(docs)},
+        extension_map={".tar.gz": "Documents"},
+        min_file_age_seconds=0,
+    )
+
+    assert len(actions) == 1
+    assert actions[0]["file_type"] == ".tar.gz"
+    assert actions[0]["base_category"] == "Documents"
+    assert Path(actions[0]["dest_path"]) == docs / "archive (1).tar.gz"
+    assert (docs / "archive (1).tar.gz").read_text(encoding="utf-8") == "demo"
+    assert not source.exists()
+
+
+def test_future_dated_file_is_not_moved(tmp_path):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    docs = tmp_path / "Docs"
+    source = _aged_file(downloads, "tomorrow.pdf")
+    future = time.time() + 86_400
+    os.utime(source, (future, future))
+
+    actions = sort_folder(
+        downloads,
+        use_chronological=False,
+        routing_map={"Documents": str(docs)},
+        min_file_age_seconds=0,
+    )
+
+    assert actions == []
+    assert source.is_file()
+    assert not docs.exists()
+
+
 def test_partial_download_sibling_blocks_move(tmp_path):
     downloads = tmp_path / "Downloads"
     downloads.mkdir()
@@ -505,6 +589,23 @@ def test_underscores_are_project_match_boundaries():
     assert resolve_metadata("Acme_Invoice_001.pdf", projects) == (
         "INVOICE", 1, 2, "Acme"
     )
+
+
+def test_project_matching_handles_spaces_and_arabic_boundaries():
+    projects = [
+        {
+            "project_id": 7,
+            "project_name": "مشروع النور",
+            "client_id": 3,
+            "client_name": "شركة النور",
+        },
+    ]
+
+    assert resolve_metadata("تقرير_مشروع_النور.pdf", projects) == (
+        "GENERAL", 7, 3, "مشروع النور"
+    )
+    # Vocalizing the same name must not break the match.
+    assert resolve_metadata("مَشْرُوعُ_النُّور.pdf", projects)[1] == 7
 
 
 def test_ambiguous_client_match_is_left_unassigned():

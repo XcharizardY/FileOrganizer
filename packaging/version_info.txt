@@ -16,7 +16,7 @@ VSVersionInfo(
           "040904B0",
           [
             StringStruct("CompanyName", "FileOrganizerStealth"),
-            StringStruct("FileDescription", "Silent tray file organizer"),
+            StringStruct("FileDescription", "Quiet background file organizer"),
             StringStruct("FileVersion", "1.0.0.0"),
             StringStruct("InternalName", "FileOrganizerStealth"),
             StringStruct("LegalCopyright", "Copyright (c) 2026"),

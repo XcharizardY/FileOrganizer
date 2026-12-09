@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-from config_store import (
+from fileorganizer.config_store import (
     CONFIG_VERSION,
     DEFAULT_IGNORE_PATTERNS,
     AppConfig,
@@ -19,6 +19,7 @@ def test_missing_file_returns_defaults(tmp_path):
     assert config.watch_folders == []
     assert config.use_chronological is True
     assert config.routing_map == {}
+    assert config.extension_map == {}
     assert config.sort_by_extension is False
     assert config.dashboard_db_path == ""
     assert config.duplicate_policy == "rename"
@@ -77,6 +78,28 @@ def test_invalid_json_returns_defaults(tmp_path):
     assert load_config(config_path) == AppConfig()
 
 
+def test_extension_map_is_normalized_and_validated(tmp_path):
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        json.dumps({
+            "extension_map": {
+                "psd": "Images",
+                "*.JSON": "Documents",
+                ".bad": "NotACategory",
+                "": "Images",
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    config = load_config(config_path)
+
+    assert config.extension_map == {
+        ".psd": "Images",
+        ".json": "Documents",
+    }
+
+
 def test_save_config_round_trips_utf8_paths_atomically(tmp_path):
     config_path = tmp_path / "config.json"
     config = AppConfig(
@@ -105,6 +128,7 @@ def test_saved_config_contains_version_and_new_defaults(tmp_path):
     assert data["duplicate_policy"] == "rename"
     assert data["ignore_hidden"] is True
     assert data["min_file_age_seconds"] == 10
+    assert data["extension_map"] == {}
 
 def test_utf8_bom_is_accepted(tmp_path):
     config_path = tmp_path / "config.json"
@@ -130,6 +154,15 @@ def test_infinite_age_is_sanitized(tmp_path):
     assert config.min_file_age_seconds == 10
 
 
+def test_boolean_age_is_ignored(tmp_path):
+    config_path = tmp_path / "config.json"
+    config_path.write_text('{"min_file_age_seconds": true}', encoding="utf-8")
+
+    config = load_config(config_path)
+
+    assert config.min_file_age_seconds == 10
+
+
 def test_corrupt_config_is_backed_up_and_warns(tmp_path):
     config_path = tmp_path / "config.json"
     config_path.write_text("{not valid json", encoding="utf-8")
@@ -140,3 +173,31 @@ def test_corrupt_config_is_backed_up_and_warns(tmp_path):
     assert (tmp_path / "config.json.bak").read_text(encoding="utf-8") == "{not valid json"
     assert "could not be read" in consume_load_warning().lower()
     assert consume_load_warning() == ""
+
+
+def test_second_corrupt_config_does_not_overwrite_the_first_backup(tmp_path):
+    config_path = tmp_path / "config.json"
+    config_path.write_text("{first corrupt config", encoding="utf-8")
+    load_config(config_path)
+    first_backup = (tmp_path / "config.json.bak").read_text(encoding="utf-8")
+
+    config_path.write_text("{second corrupt config", encoding="utf-8")
+    warning = ""
+    config = load_config(config_path)
+    warning = consume_load_warning()
+
+    assert config == AppConfig()
+    assert (tmp_path / "config.json.bak").read_text(encoding="utf-8") == first_backup
+    corrupt_copies = list(tmp_path.glob("config.json.corrupt-*.bak"))
+    assert len(corrupt_copies) == 1
+    assert corrupt_copies[0].read_text(encoding="utf-8") == "{second corrupt config"
+    assert str(corrupt_copies[0]) in warning
+
+
+def test_paused_state_round_trips(tmp_path):
+    config_path = tmp_path / "config.json"
+    config = AppConfig(paused=True)
+
+    save_config(config_path, config)
+
+    assert load_config(config_path).paused is True

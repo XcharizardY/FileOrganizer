@@ -13,7 +13,7 @@ import os
 import sys
 from pathlib import Path
 
-from app_paths import app_data_dir
+from .app_paths import app_data_dir
 
 _PROGRAM_FILES_ENV = ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432")
 
@@ -126,18 +126,19 @@ def validate_destination(path: str) -> str | None:
     return _validate_location(path, "Destination")
 
 
-def validate_watch_folder(
+def _validate_watch_folder(
     path: str,
     routing_map: dict[str, str] | None = None,
     other_watch_folders: list[str] | None = None,
+    *,
+    require_exists: bool = True,
 ) -> str | None:
-    """Return a user-facing error, or None when a watch folder is safe."""
     error = _validate_location(path, "Watch folder")
     if error:
         return error
 
     resolved = _resolved(expand_path(path))
-    if not Path(resolved).is_dir():
+    if require_exists and not Path(resolved).is_dir():
         return "Watch folder no longer exists."
 
     for category, destination in (routing_map or {}).items():
@@ -156,12 +157,56 @@ def validate_watch_folder(
             )
 
     for other in other_watch_folders or []:
-        if not other or _same_path(path, other):
+        if not other:
             continue
-        if _is_inside(resolved, other) or _is_inside(other, resolved):
+        other_resolved = _resolved(expand_path(other))
+        if _same_path(resolved, other_resolved):
+            continue
+        if _is_inside(resolved, other_resolved) or _is_inside(other_resolved, resolved):
             return "Watch folders cannot overlap each other."
 
     return None
+
+
+def validate_watch_folder(
+    path: str,
+    routing_map: dict[str, str] | None = None,
+    other_watch_folders: list[str] | None = None,
+) -> str | None:
+    """Return a user-facing error, or None when a watch folder is safe."""
+    return _validate_watch_folder(
+        path, routing_map, other_watch_folders, require_exists=True
+    )
+
+
+def filter_watch_folders(
+    watch_folders: list[str],
+    routing_map: dict[str, str] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Return only safe, non-overlapping watch folders plus descriptions of rejects.
+
+    Missing folders are kept so a disconnected drive is surfaced as
+    unavailable rather than silently dropped from the watch list.
+    """
+    safe: list[str] = []
+    problems: list[str] = []
+    for raw_folder in watch_folders:
+        if not isinstance(raw_folder, str) or not raw_folder.strip():
+            continue
+        normalized = normalize_path(raw_folder)
+        if any(_same_path(normalized, existing) for existing in safe):
+            continue
+        error = _validate_watch_folder(
+            normalized,
+            routing_map,
+            safe,
+            require_exists=False,
+        )
+        if error:
+            problems.append(f"{raw_folder}: {error}")
+        else:
+            safe.append(normalized)
+    return safe, problems
 
 
 def filter_routing_map(

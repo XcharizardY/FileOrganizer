@@ -3,7 +3,8 @@ from pathlib import Path
 
 from PyQt6.QtGui import QIcon
 
-import main
+from fileorganizer.locations import ICON_PATH, TRAY_ICON_PATH
+from fileorganizer.ui import load_icon
 
 
 def _png_size(path):
@@ -13,16 +14,16 @@ def _png_size(path):
 
 
 def test_app_and_tray_icons_exist_and_load(app):
-    assert Path(main.ICON_PATH).is_file()
-    assert Path(main.TRAY_ICON_PATH).is_file()
-    assert not QIcon(main.ICON_PATH).isNull()
-    assert not QIcon(main.TRAY_ICON_PATH).isNull()
+    assert Path(ICON_PATH).is_file()
+    assert Path(TRAY_ICON_PATH).is_file()
+    assert not QIcon(ICON_PATH).isNull()
+    assert not QIcon(TRAY_ICON_PATH).isNull()
 
 
 def test_tray_icon_is_256_square():
-    assert _png_size(main.TRAY_ICON_PATH) == (256, 256)
+    assert _png_size(TRAY_ICON_PATH) == (256, 256)
 
 
 def test_load_icon_falls_back_to_existing_path(app):
-    icon = main.load_icon("missing/icon.png", main.ICON_PATH)
+    icon = load_icon("missing/icon.png", ICON_PATH)
     assert not icon.isNull()

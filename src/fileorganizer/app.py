@@ -1,0 +1,805 @@
+"""Tray application lifecycle and the background sorting thread."""
+
+from __future__ import annotations
+
+import os
+import sys
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6.QtGui import QAction
+from PyQt6.QtWidgets import (
+    QApplication,
+    QMenu,
+    QMessageBox,
+    QSystemTrayIcon,
+    QWidget,
+)
+
+from .ai_sorter import sort_folder
+from .background_watcher import BackgroundWatcher
+from .config_store import (
+    AppConfig,
+    consume_load_warning,
+)
+from .config_store import (
+    load_config as load_app_config,
+)
+from .config_store import (
+    save_config as save_app_config,
+)
+from .dashboard_bridge import DashboardBridge
+from .destination_safety import filter_routing_map, filter_watch_folders
+from .history import MoveHistory
+from .history_dialog import HistoryDialog
+from .locations import CONFIG_PATH, HISTORY_PATH, ICON_PATH, TRAY_ICON_PATH
+from .logger_setup import LOG_PATH, get_logger
+from .ui import PreviewDialog, SettingsWindow, load_icon
+
+logger = get_logger()
+
+MoveRecord = dict[str, Any]
+
+
+class PreviewThread(QThread):
+    """Build a dry-run preview without blocking the interface thread.
+
+    Network folders can take seconds to enumerate. The worker also collects
+    every existing file in the newly watched folders, because "only organize
+    new files" must exclude files that the sorter itself would skip (young,
+    hidden, or ignored files) as well.
+    """
+
+    preview_ready = pyqtSignal(object, object, object)
+    preview_failed = pyqtSignal(str)
+
+    def __init__(
+        self,
+        config: AppConfig,
+        unseen_folders: list[str],
+        history: MoveHistory,
+    ) -> None:
+        super().__init__()
+        self.config = config
+        self.unseen_folders = unseen_folders
+        self.history = history
+
+    def run(self) -> None:
+        try:
+            routing_map, _problems = filter_routing_map(self.config.routing_map)
+            safe_folders, _watch_problems = filter_watch_folders(
+                self.unseen_folders, routing_map
+            )
+            available = [
+                folder
+                for folder in safe_folders
+                if not self.isInterruptionRequested() and Path(folder).is_dir()
+            ]
+            planned: list[dict[str, Any]] = []
+            existing: list[str] = []
+            for folder in available:
+                if self.isInterruptionRequested():
+                    return
+                planned.extend(
+                    sort_folder(
+                        folder,
+                        use_chronological=self.config.use_chronological,
+                        routing_map=routing_map,
+                        extension_map=self.config.extension_map,
+                        sort_by_extension=self.config.sort_by_extension,
+                        active_projects=[],
+                        duplicate_policy=self.config.duplicate_policy,
+                        ignore_patterns=self.config.ignore_patterns,
+                        ignore_hidden=self.config.ignore_hidden,
+                        should_attempt=lambda path: not self.history.is_excluded(path),
+                        # A dry run is safe to preview immediately; postponing
+                        # young files here would hide them from the first-scan
+                        # choice and let them move later without consent.
+                        min_file_age_seconds=0,
+                        dry_run=True,
+                        should_stop=self.isInterruptionRequested,
+                    )
+                )
+                try:
+                    with os.scandir(folder) as entries:
+                        existing.extend(
+                            entry.path
+                            for entry in entries
+                            if entry.is_file(follow_symlinks=False)
+                        )
+                except OSError as error:
+                    logger.warning(
+                        f"Could not list '{folder}' for preview exclusions: {error}"
+                    )
+            if not self.isInterruptionRequested():
+                self.preview_ready.emit(planned, available, existing)
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"Could not build the first-scan preview: {error}")
+            if not self.isInterruptionRequested():
+                self.preview_failed.emit(str(error))
+
+
+class WatcherThread(QThread):
+    # Emitted once per scan with the number of files moved and a short
+    # sample of their names. Qt signals are thread-safe to emit from any
+    # thread; connect() in the GUI thread handles the marshal.
+    files_organized = pyqtSignal(int, str)
+    status_changed = pyqtSignal(int, int, str, str)
+
+    def __init__(
+        self,
+        config: AppConfig,
+        history: MoveHistory | None = None,
+    ) -> None:
+        super().__init__()
+        self.watcher = BackgroundWatcher(
+            config,
+            history=history,
+            on_files_organized=self._emit_batch,
+            on_status=self.status_changed.emit,
+        )
+        self.invalid_destinations = self.watcher.invalid_destinations
+        self.invalid_watch_folders = self.watcher.invalid_watch_folders
+
+    def _emit_batch(self, moved_files: list[MoveRecord]) -> None:
+        count = len(moved_files)
+        names = [
+            data.get("filename", "")
+            for data in moved_files
+            if data.get("filename")
+        ]
+        sample = ", ".join(names[:3])
+        if count > 3:
+            sample = f"{sample}, +{count - 3} more"
+        self.files_organized.emit(count, sample)
+
+    def run(self) -> None:
+        self.watcher.start_watching()
+
+    def retry_now(self) -> None:
+        self.watcher.retry_now()
+
+    def request_stop(self) -> None:
+        """Ask the sort scan to stop without waiting on the GUI thread."""
+        self.watcher.stop()
+        self.quit()
+
+    def stop(self, timeout_ms: int = 5000) -> bool:
+        self.request_stop()
+        return self.wait(timeout_ms)
+
+
+class StealthOrganizer:
+    def __init__(self, app: QApplication | None = None) -> None:
+        if app is not None:
+            self.app = app
+        else:
+            instance = QApplication.instance()
+            self.app = (
+                instance
+                if isinstance(instance, QApplication)
+                else QApplication(sys.argv)
+            )
+        self.app.setApplicationName("FileOrganizerStealth")
+        self.app.setApplicationDisplayName("FileOrganizerStealth")
+        self.app.setQuitOnLastWindowClosed(False)
+
+        self.app.setWindowIcon(load_icon(ICON_PATH))
+
+        self.thread: WatcherThread | None = None
+        self.preview_thread: PreviewThread | None = None
+        self.preview_required = False
+        self._pending_start = False
+        self._quitting = False
+        self.waiting_count = 0
+        self.failed_count = 0
+        self.last_error = ""
+        self.missing_folders: list[str] = []
+        self.invalid_destination_count = 0
+        self.invalid_watch_folder_count = 0
+        self._history_warning_shown = False
+        # QDialog/QMessageBox require a QWidget parent. This hidden widget is
+        # used for dialogs opened from the tray; passing the StealthOrganizer
+        # object itself raises TypeError and killed the windowed build.
+        self.ui_parent = QWidget()
+        self.ui_parent.setWindowFlag(Qt.WindowType.Tool)
+        self.config = self.load_config()
+        self.is_paused = bool(self.config.paused)
+        config_warning = consume_load_warning()
+        self.history = MoveHistory(HISTORY_PATH)
+        logger.info("FileOrganizerStealth starting up")
+
+        self.init_tray()
+        if config_warning:
+            self.tray.showMessage(
+                "Settings Reset",
+                config_warning,
+                QSystemTrayIcon.MessageIcon.Warning,
+                8000,
+            )
+
+        if self.config.watch_folders:
+            if self.is_paused:
+                self.update_tray_state()
+            else:
+                self.start_watching()
+        else:
+            self.open_settings()
+
+    def load_config(self) -> AppConfig:
+        return load_app_config(CONFIG_PATH)
+
+    def save_config(self, config: AppConfig) -> None:
+        save_app_config(CONFIG_PATH, config)
+
+    def init_tray(self) -> None:
+        self.tray = QSystemTrayIcon()
+        self.tray.setIcon(load_icon(TRAY_ICON_PATH, ICON_PATH))
+
+        self.menu = QMenu()
+        self.status_action = QAction("Idle")
+        self.status_action.setEnabled(False)
+        self.menu.addAction(self.status_action)
+        self.menu.addSeparator()
+
+        self.pause_action = QAction("Pause Watching")
+        self.pause_action.triggered.connect(self.toggle_pause)
+        self.menu.addAction(self.pause_action)
+
+        self.scan_action = QAction("Scan Now")
+        self.scan_action.triggered.connect(self.scan_now)
+        self.menu.addAction(self.scan_action)
+        self.menu.addSeparator()
+
+        self.history_action = QAction("Move History...")
+        self.history_action.triggered.connect(self.open_history)
+        self.menu.addAction(self.history_action)
+
+        self.settings_action = QAction("Settings")
+        self.settings_action.triggered.connect(self.open_settings)
+        self.menu.addAction(self.settings_action)
+
+        self.logs_action = QAction("Open Logs")
+        self.logs_action.triggered.connect(self.open_logs)
+        self.menu.addAction(self.logs_action)
+        self.menu.addSeparator()
+
+        self.quit_action = QAction("Quit Organizer")
+        self.quit_action.triggered.connect(self.quit_app)
+        self.menu.addAction(self.quit_action)
+
+        self.tray.setContextMenu(self.menu)
+        self.update_tray_state()
+        self.tray.show()
+
+    def update_tray_state(self) -> None:
+        if self._quitting:
+            self.status_action.setText("Stopping...")
+            self.tray.setToolTip(
+                "FileOrganizerStealth\nFinishing the current move, then "
+                "shutting down."
+            )
+            self.pause_action.setEnabled(False)
+            self.scan_action.setEnabled(False)
+            self.history_action.setEnabled(False)
+            self.settings_action.setEnabled(False)
+            return
+
+        folder_count = len(self.config.watch_folders)
+        noun = "folder" if folder_count == 1 else "folders"
+        history_failed = bool(
+            self.thread and self.thread.watcher.history_failed
+        )
+
+        if folder_count and self.is_paused:
+            self.status_action.setText("Paused")
+            self.tray.setToolTip("FileOrganizerStealth (Paused)")
+            self.pause_action.setText("Resume Watching")
+            self.pause_action.setEnabled(True)
+            self.scan_action.setEnabled(False)
+            return
+
+        if folder_count and self.preview_required:
+            status = "Preview needed"
+            tooltip = (
+                "FileOrganizerStealth\n"
+                "Choose what to do with files already in the newly watched "
+                "folder before watching starts."
+            )
+            if self.missing_folders:
+                status += f" - {len(self.missing_folders)} unavailable"
+                tooltip += "\nUnavailable: " + ", ".join(
+                    self.missing_folders[:3]
+                )
+            self.status_action.setText(status)
+            self.tray.setToolTip(tooltip)
+            self.pause_action.setText("Pause Watching")
+            self.pause_action.setEnabled(True)
+            self.scan_action.setEnabled(True)
+            return
+
+        if folder_count and self.preview_thread is not None:
+            self.status_action.setText("Preparing preview...")
+            self.tray.setToolTip(
+                "FileOrganizerStealth\nScanning the new watch folder "
+                "without moving anything."
+            )
+            self.pause_action.setText("Pause Watching")
+            self.pause_action.setEnabled(False)
+            self.scan_action.setEnabled(False)
+            return
+
+        if folder_count:
+            status = f"Watching {folder_count} {noun}"
+            tooltip = f"FileOrganizerStealth Active\nWatching {folder_count} {noun}"
+
+            if self.missing_folders:
+                status += f" - {len(self.missing_folders)} unavailable"
+                tooltip += (
+                    "\nUnavailable: "
+                    + ", ".join(self.missing_folders[:3])
+                )
+            if self.waiting_count:
+                waiting_noun = "file" if self.waiting_count == 1 else "files"
+                status += f" - {self.waiting_count} waiting"
+                tooltip += (
+                    f"\nWaiting on {self.waiting_count} {waiting_noun}"
+                )
+            if self.failed_count:
+                failed_noun = "file" if self.failed_count == 1 else "files"
+                status += f" - {self.failed_count} failed"
+                tooltip += (
+                    f"\n{failed_noun.capitalize()} that could not be moved: "
+                    f"{self.failed_count} (use Scan Now to retry)"
+                )
+            if self.invalid_watch_folder_count:
+                status += (
+                    f" - {self.invalid_watch_folder_count} unsafe "
+                    "watch folder(s) ignored"
+                )
+                tooltip += (
+                    "\nSome watch folders were rejected as unsafe; open "
+                    "Settings to fix them."
+                )
+            if self.invalid_destination_count:
+                status += (
+                    f" - {self.invalid_destination_count} unsafe "
+                    "destination(s) ignored"
+                )
+                tooltip += (
+                    "\nSome destinations were rejected as unsafe; open "
+                    "Settings to fix them."
+                )
+            if history_failed:
+                status = "Paused - move history error"
+                tooltip += (
+                    "\nSorting is paused because the move history could not "
+                    "be written. Use Scan Now after fixing the database."
+                )
+            if self.last_error:
+                tooltip += f"\nLast error: {self.last_error[:160]}"
+            self.status_action.setText(status)
+            self.tray.setToolTip(tooltip)
+            self.pause_action.setText("Pause Watching")
+            self.pause_action.setEnabled(True)
+            self.scan_action.setEnabled(True)
+            return
+
+        self.status_action.setText("Idle - no watched folders")
+        self.tray.setToolTip("FileOrganizerStealth (Idle)")
+        self.pause_action.setText("Pause Watching")
+        self.pause_action.setEnabled(False)
+        self.scan_action.setEnabled(False)
+
+    def _persist_paused(self, paused: bool) -> None:
+        self.config = replace(self.config, paused=paused)
+        try:
+            self.save_config(self.config)
+        except (OSError, TypeError, ValueError) as error:
+            logger.error(f"Failed to save pause state: {error}")
+
+    def open_settings(self) -> None:
+        was_paused = self.is_paused
+        dialog = SettingsWindow(self.config, self.ui_parent)
+        if not dialog.exec():
+            return
+
+        self.config = dialog.config
+        if was_paused:
+            self.config = replace(self.config, paused=True)
+        else:
+            self.config = replace(self.config, paused=False)
+
+        try:
+            self.save_config(self.config)
+        except (OSError, TypeError, ValueError) as e:
+            logger.error(f"Failed to save config '{CONFIG_PATH}': {e}")
+            QMessageBox.warning(
+                self.ui_parent,
+                "Could Not Save Settings",
+                f"Your settings are active for this session, but couldn't be written to:\n{CONFIG_PATH}\n\nError: {e}",
+            )
+
+        if was_paused and self.config.watch_folders:
+            self.is_paused = True
+            self._pending_start = False
+            self._request_thread_stop()
+            if self.preview_thread is not None:
+                self.preview_thread.requestInterruption()
+            self.preview_required = False
+            self.update_tray_state()
+        elif not self.config.watch_folders:
+            self.is_paused = False
+            self._pending_start = False
+            self._request_thread_stop()
+            self.update_tray_state()
+        else:
+            self.is_paused = False
+            self.start_watching()
+
+    def _preview_unseen_folders(self) -> bool:
+        """Start a background preview.
+
+        Returns True when there is nothing to preview (the caller may start
+        watching), or False when a preview worker was started/deferred.
+        """
+        if self.preview_thread is not None:
+            if self.preview_thread.isRunning():
+                return False
+            # The worker has finished, but its queued finished signal has not
+            # been handled yet. Dropping the reference here is safe.
+            self.preview_thread = None
+        previewed = set(self.config.previewed_watch_folders)
+        unseen = [
+            folder
+            for folder in self.config.watch_folders
+            if folder and folder not in previewed
+        ]
+        if not unseen:
+            return True
+
+        self.preview_required = False
+        self.preview_thread = PreviewThread(self.config, unseen, self.history)
+        self.preview_thread.preview_ready.connect(self._show_preview)
+        self.preview_thread.preview_failed.connect(self._preview_failed)
+        self.preview_thread.finished.connect(self._preview_finished)
+        self.preview_thread.start()
+        return False
+
+    def _preview_finished(self) -> None:
+        thread = self.preview_thread
+        if thread is not None and thread.isRunning():
+            return
+        self.preview_thread = None
+        if self._quitting:
+            self._maybe_finish_quit()
+        else:
+            self.update_tray_state()
+
+    def _preview_failed(self, message: str) -> None:
+        self.preview_thread = None
+        self.preview_required = True
+        self.update_tray_state()
+        self.tray.showMessage(
+            "Preview Failed",
+            f"The first-scan preview could not be created:\n{message}",
+            QSystemTrayIcon.MessageIcon.Warning,
+            6000,
+        )
+
+    def _show_preview(
+        self,
+        planned: list[MoveRecord],
+        available: list[str],
+        existing: list[str],
+    ) -> None:
+        if self._quitting:
+            return
+        if self.is_paused:
+            self.preview_required = bool(available)
+            self.update_tray_state()
+            return
+
+        choice = "organize"
+        if planned:
+            dialog = PreviewDialog(planned, self.ui_parent)
+            dialog.exec()
+            choice = dialog.choice
+
+        if choice == "cancel":
+            self.preview_required = True
+            self.update_tray_state()
+            self.tray.showMessage(
+                "Preview Cancelled",
+                "No files were moved. Choose Scan Now or Resume Watching "
+                "when you are ready to decide.",
+                QSystemTrayIcon.MessageIcon.Information,
+                4000,
+            )
+            return
+
+        if choice == "leave":
+            if not self.history.exclude_paths(existing):
+                self.preview_required = True
+                self.update_tray_state()
+                self.tray.showMessage(
+                    "Could Not Save Preview Choice",
+                    "The existing files could not be added to the exclusion "
+                    "list, so watching was not started. Open Logs for details.",
+                    QSystemTrayIcon.MessageIcon.Warning,
+                    6000,
+                )
+                return
+            logger.info(
+                f"Left {len(existing)} existing file(s) in newly watched "
+                "folder(s) untouched"
+            )
+
+        self.config = replace(
+            self.config,
+            previewed_watch_folders=list(
+                dict.fromkeys(
+                    self.config.previewed_watch_folders + available
+                )
+            ),
+        )
+        try:
+            self.save_config(self.config)
+        except (OSError, TypeError, ValueError) as e:
+            logger.error(f"Failed to save preview state: {e}")
+
+        self.preview_required = False
+        self.start_watching()
+
+    def start_watching(self) -> None:
+        if self._quitting or self.is_paused:
+            self.update_tray_state()
+            return
+
+        if self.thread is not None:
+            # A previous scan may still be finishing a network operation.
+            # Ask it to stop and start only after its finished signal.
+            self._pending_start = True
+            self.thread.request_stop()
+            self.update_tray_state()
+            return
+
+        self.waiting_count = 0
+        self.failed_count = 0
+        self.last_error = ""
+        self.invalid_destination_count = 0
+        self.invalid_watch_folder_count = 0
+        self._history_warning_shown = False
+
+        if not self.config.watch_folders:
+            self.update_tray_state()
+            return
+
+        if not self._preview_unseen_folders():
+            self.update_tray_state()
+            return
+
+        self.thread = WatcherThread(self.config, self.history)
+        self.thread.files_organized.connect(self.show_organize_summary)
+        self.thread.status_changed.connect(self.update_health)
+        self.thread.finished.connect(
+            lambda thread=self.thread: self._watcher_finished(thread)
+        )
+        self.thread.start()
+        self.invalid_destination_count = len(self.thread.invalid_destinations)
+        self.invalid_watch_folder_count = len(self.thread.invalid_watch_folders)
+        self.update_tray_state()
+
+        if self.thread.invalid_watch_folders or self.thread.invalid_destinations:
+            problems = (
+                self.thread.invalid_watch_folders
+                + self.thread.invalid_destinations
+            )
+            details = "\n".join(problems[:3])
+            remaining = len(problems) - 3
+            if remaining > 0:
+                details += f"\nand {remaining} more"
+            title = (
+                "Unsafe Folders Ignored"
+                if self.thread.invalid_watch_folders
+                else "Unsafe Destinations Ignored"
+            )
+            self.tray.showMessage(
+                title,
+                f"{details}\nOpen Settings to fix them.",
+                QSystemTrayIcon.MessageIcon.Warning,
+                6000,
+            )
+            return
+
+        count = len(self.config.watch_folders)
+        noun = "folder" if count == 1 else "folders"
+        self.tray.showMessage(
+            "FileOrganizerStealth Active",
+            f"Quietly organizing {count} {noun}",
+            QSystemTrayIcon.MessageIcon.Information,
+            2000,
+        )
+
+    def _request_thread_stop(self) -> None:
+        if self.thread is not None:
+            self.thread.request_stop()
+
+    def _watcher_finished(self, thread: WatcherThread) -> None:
+        if thread is not self.thread:
+            return
+        self.thread = None
+        if self._quitting:
+            self._maybe_finish_quit()
+            return
+        if self._pending_start and not self.is_paused:
+            self._pending_start = False
+            self.start_watching()
+        else:
+            self._pending_start = False
+            self.update_tray_state()
+
+    def toggle_pause(self) -> None:
+        if self.is_paused:
+            self.resume_watching()
+        else:
+            self.pause_watching()
+
+    def pause_watching(self) -> None:
+        if not self.config.watch_folders:
+            return
+        self.is_paused = True
+        self._pending_start = False
+        self._persist_paused(True)
+        self._request_thread_stop()
+        if self.preview_thread is not None:
+            self.preview_thread.requestInterruption()
+            self.preview_required = True
+        self.waiting_count = 0
+        self.last_error = ""
+        self.update_tray_state()
+        self.tray.showMessage(
+            "FileOrganizerStealth",
+            "Watching paused. Files will stay where they are.",
+            QSystemTrayIcon.MessageIcon.Information,
+            2000,
+        )
+
+    def resume_watching(self) -> None:
+        if not self.is_paused:
+            return
+        self.is_paused = False
+        self._persist_paused(False)
+        self.start_watching()
+
+    def scan_now(self) -> None:
+        if self.is_paused or not self.config.watch_folders:
+            return
+        if self.thread is not None:
+            self.thread.retry_now()
+            self.tray.showMessage(
+                "FileOrganizerStealth",
+                "Scanning watched folders now.",
+                QSystemTrayIcon.MessageIcon.Information,
+                1500,
+            )
+            return
+        self.start_watching()
+
+    def open_history(self) -> None:
+        HistoryDialog(
+            self.history,
+            self.ui_parent,
+            on_undone=self._handle_undone,
+        ).exec()
+
+    def _handle_undone(self, record: MoveRecord) -> None:
+        """Update the dashboard from the undo worker, never the GUI thread."""
+        if not self.config.dashboard_db_path:
+            return
+        try:
+            row_id = record.get("dashboard_row_id")
+            DashboardBridge(self.config.dashboard_db_path).mark_restored(
+                record.get("dest_path", ""),
+                record.get("source_path", ""),
+                row_id=int(row_id) if row_id is not None else None,
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"Could not update the dashboard after undo: {e}")
+
+    def open_logs(self) -> None:
+        if not os.path.exists(LOG_PATH):
+            self.tray.showMessage(
+                "FileOrganizerStealth",
+                "No log entries have been written yet.",
+                QSystemTrayIcon.MessageIcon.Information,
+                2000,
+            )
+            return
+        try:
+            os.startfile(LOG_PATH)
+        except OSError as e:
+            self.tray.showMessage(
+                "FileOrganizerStealth",
+                f"Could not open the log file:\n{e}",
+                QSystemTrayIcon.MessageIcon.Warning,
+                3000,
+            )
+
+    def show_organize_summary(self, count: int, sample: str) -> None:
+        if count <= 0:
+            return
+        noun = "file" if count == 1 else "files"
+        message = f"Moved {count} {noun}"
+        if sample:
+            message += f"\n{sample}"
+        self.tray.showMessage(
+            "FileOrganizerStealth",
+            message,
+            QSystemTrayIcon.MessageIcon.Information,
+            3000,
+        )
+
+    def update_health(
+        self,
+        waiting: int,
+        failed: int,
+        last_error: str,
+        missing: str = "",
+    ) -> None:
+        self.waiting_count = max(0, int(waiting))
+        self.failed_count = max(0, int(failed))
+        self.last_error = last_error or ""
+        if missing:
+            self.missing_folders = [
+                line for line in missing.splitlines() if line
+            ]
+        else:
+            self.missing_folders = []
+        if (
+            self.thread
+            and self.thread.watcher.history_failed
+            and not self._history_warning_shown
+        ):
+            self._history_warning_shown = True
+            self.tray.showMessage(
+                "Sorting Paused",
+                self.thread.watcher.history_error
+                or "Move history could not be written.",
+                QSystemTrayIcon.MessageIcon.Warning,
+                6000,
+            )
+        self.update_tray_state()
+
+    def quit_app(self) -> None:
+        if self._quitting:
+            return
+        logger.info("FileOrganizerStealth shutting down")
+        self._quitting = True
+        self._pending_start = False
+        if self.preview_thread is not None:
+            self.preview_thread.requestInterruption()
+        if self.thread is not None:
+            # Never wait on the GUI thread. A move on a slow network share can
+            # take a long time; the tray shows "Stopping..." and the app exits
+            # as soon as the current file finishes.
+            self.thread.request_stop()
+        self.update_tray_state()
+        self._maybe_finish_quit()
+
+    def _maybe_finish_quit(self) -> None:
+        if not self._quitting:
+            return
+        preview = self.preview_thread
+        if preview is not None and preview.isRunning():
+            return
+        if self.thread is not None:
+            return
+        self._finish_quit()
+
+    def _finish_quit(self) -> None:
+        self.history.close()
+        self.tray.hide()
+        self.app.quit()

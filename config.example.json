@@ -1,5 +1,5 @@
 {
-    "config_version": 3,
+    "config_version": 5,
     "watch_folders": [
         "C:\\Users\\Example\\Downloads"
     ],
@@ -14,6 +14,7 @@
         "Videos": "C:\\Users\\Example\\Videos",
         "Audio": "C:\\Users\\Example\\Music"
     },
+    "extension_map": {},
     "sort_by_extension": false,
     "dashboard_db_path": "",
     "duplicate_policy": "rename",
@@ -25,5 +26,6 @@
     ],
     "ignore_hidden": true,
     "min_file_age_seconds": 10,
-    "previewed_watch_folders": []
+    "previewed_watch_folders": [],
+    "paused": false
 }

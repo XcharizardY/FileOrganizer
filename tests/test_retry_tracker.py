@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from retry_tracker import RetryTracker
+from fileorganizer.retry_tracker import RetryTracker
 
 
 def _make_file(tmp_path, name="report.pdf", content="demo"):
@@ -102,6 +102,22 @@ def test_failed_files_stop_retrying_and_are_counted(tmp_path):
     assert delay == 5
 
 
+def test_changed_failed_file_becomes_eligible_again(tmp_path):
+    now = [100.0]
+    tracker = RetryTracker(clock=lambda: now[0], max_attempts=2)
+    source = _make_file(tmp_path)
+
+    for _ in range(2):
+        tracker.record_failure(source, OSError("locked"))
+        now[0] += 60
+    assert tracker.should_attempt(source) is False
+
+    source.write_text("a new version arrives", encoding="utf-8")
+
+    assert tracker.should_attempt(source) is True
+    assert tracker.failed_count() == 0
+
+
 def test_last_error_is_the_newest_failure(tmp_path):
     now = [100.0]
     tracker = RetryTracker(clock=lambda: now[0])
@@ -113,3 +129,15 @@ def test_last_error_is_the_newest_failure(tmp_path):
     tracker.record_failure(second, OSError("second error"))
 
     assert tracker.last_error() == "second error"
+
+
+def test_permanent_failure_stops_retrying_and_surfaces_error(tmp_path):
+    tracker = RetryTracker()
+    source = _make_file(tmp_path)
+
+    tracker.record_permanent_failure(source, OSError("path too long"))
+
+    assert tracker.should_attempt(source) is False
+    assert tracker.failed_count() == 1
+    assert tracker.waiting_count() == 0
+    assert "path too long" in tracker.last_error()

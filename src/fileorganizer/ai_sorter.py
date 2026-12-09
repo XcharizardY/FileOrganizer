@@ -4,13 +4,27 @@ import os
 import re
 import stat
 import time
+import unicodedata
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
+from typing import Any
 
-from app_paths import app_data_dir, project_root
-from logger_setup import get_logger
-from safe_move import PermanentMoveError, move_no_overwrite
+from .app_paths import app_data_dir, project_root
+from .file_types import CATEGORY_SET, normalize_extension
+from .logger_setup import get_logger
+from .safe_move import PermanentMoveError, move_no_overwrite
 
 logger = get_logger()
+
+# Timestamps a little ahead of the system clock are normal on FAT-formatted
+# drives and after syncing from another time zone. Larger values usually mean
+# a file was deliberately future-dated; do not organize it until the clock
+# catches up, otherwise it skips the settle check and lands in a future year.
+FUTURE_MTIME_TOLERANCE_SECONDS = 2.0
+
+
+class SortingAborted(RuntimeError):
+    """Raised when a scan must stop immediately (pause, quit, or no history)."""
 
 CATEGORIES = {
     ".jpg": "Images", ".jpeg": "Images", ".png": "Images", ".gif": "Images",
@@ -73,26 +87,84 @@ DOCUMENT_TYPES = {
     "ASSET": {"mockup", "wireframe", "logo", "design"},
 }
 
+# Arabic diacritics (harakat), Quranic marks, and tatweel are not letters.
+# Removing them lets a vocalized name match the same name written plainly.
+_ARABIC_MARKS = re.compile(r"[\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed\u0640]")
+_LETTER_VARIANTS = str.maketrans(
+    {
+        "\u0623": "\u0627",  # alef with hamza above -> alef
+        "\u0625": "\u0627",  # alef with hamza below -> alef
+        "\u0622": "\u0627",  # alef with madda -> alef
+        "\u0671": "\u0627",  # alef wasla -> alef
+        "\u0649": "\u064a",  # alef maksura -> yeh
+        "\u0629": "\u0647",  # teh marbuta -> heh
+    }
+)
+
+
+def build_extension_map(
+    overrides: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Merge built-in file types with user overrides from Settings.
+
+    Overrides are normalized again so a hand-edited config file cannot create
+    an invalid extension folder or route a file to a non-existent category.
+    """
+    merged = dict(CATEGORIES)
+    for raw_extension, category in (overrides or {}).items():
+        extension = normalize_extension(raw_extension)
+        if extension and category in CATEGORY_SET:
+            merged[extension] = category
+    # A compound archive is one logical extension. Unless the user maps the
+    # whole suffix explicitly, inherit the category of its final component.
+    for suffix in COMPOUND_SUFFIXES:
+        merged.setdefault(suffix, merged.get(Path(suffix).suffix, "Archives"))
+    return merged
+
+
+def _tokens(value: str) -> tuple[str, ...]:
+    """Split a name into case-folded tokens using Unicode word boundaries.
+
+    ``\\W`` treats Arabic, Hebrew, and other non-Latin letters as word
+    characters, so a project called "مشروع النور" matches
+    "تقرير_مشروع_النور.pdf" as well as Latin names match underscores and
+    spaces. Combining Arabic marks and tatweel are removed first so
+    vocalized spellings compare equal to plain ones.
+    """
+    normalized = unicodedata.normalize("NFKC", str(value)).casefold()
+    normalized = _ARABIC_MARKS.sub("", normalized).translate(_LETTER_VARIANTS)
+    return tuple(
+        token for token in re.split(r"[\W_]+", normalized, flags=re.UNICODE) if token
+    )
+
+
+def _contains_tokens(needle: str, haystack: str) -> bool:
+    """Return True when every token of ``needle`` appears in order."""
+    needle_tokens = _tokens(needle)
+    if not needle_tokens:
+        return False
+    haystack_tokens = _tokens(haystack)
+    width = len(needle_tokens)
+    return any(
+        haystack_tokens[index:index + width] == needle_tokens
+        for index in range(len(haystack_tokens) - width + 1)
+    )
+
 
 def _whole_word_match(needle: str, haystack: str) -> bool:
-    """Match a token while treating underscores as separators.
-
-    ``\\b`` considers ``_`` a word character, so "Acme" never matched
-    "Acme_Invoice_001.pdf". Underscores (and any other non-alphanumeric
-    character) are boundaries here.
-    """
-    if not needle:
-        return False
-    pattern = rf"(?<![a-z0-9]){re.escape(needle)}(?![a-z0-9])"
-    return bool(re.search(pattern, haystack))
+    """Backward-compatible alias used by older callers and tests."""
+    return _contains_tokens(needle, haystack)
 
 
-def resolve_metadata(filename: str, active_projects: list) -> tuple:
+def resolve_metadata(
+    filename: str,
+    active_projects: list[dict[str, Any]],
+) -> tuple[str, Any, Any, Any]:
     """Returns (doc_category, project_id, client_id, project_name) based on
     keyword/regex matching of the filename. Does NOT affect where the file
     is physically moved - it's metadata for the dashboard DB log only."""
-    name_lower = filename.lower()
-    tokens = set(re.split(r"[^a-z0-9]+", name_lower))
+    name_lower = filename.casefold()
+    tokens = set(_tokens(filename))
 
     doc_category = "GENERAL"
     for category, keywords in DOCUMENT_TYPES.items():
@@ -103,8 +175,8 @@ def resolve_metadata(filename: str, active_projects: list) -> tuple:
     project_matches = []
     client_matches = []
     for project in active_projects or []:
-        project_name = str(project.get("project_name") or "").lower()
-        client_name = str(project.get("client_name") or "").lower()
+        project_name = str(project.get("project_name") or "")
+        client_name = str(project.get("client_name") or "")
 
         if project_name and _whole_word_match(project_name, name_lower):
             project_matches.append(project)
@@ -131,9 +203,18 @@ def resolve_metadata(filename: str, active_projects: list) -> tuple:
     )
 
 
-def _split_suffix(name: str) -> tuple[str, str]:
+def _split_suffix(
+    name: str,
+    compound_suffixes: Iterable[str] | None = None,
+) -> tuple[str, str]:
+    """Split a filename into stem and extension, preserving known compounds."""
     lower = name.lower()
-    for suffix in COMPOUND_SUFFIXES:
+    suffixes = compound_suffixes if compound_suffixes is not None else COMPOUND_SUFFIXES
+    for suffix in sorted(
+        {str(item).lower() for item in suffixes if str(item).startswith(".")},
+        key=len,
+        reverse=True,
+    ):
         if lower.endswith(suffix) and len(name) > len(suffix):
             return name[: -len(suffix)], name[-len(suffix):]
     path = Path(name)
@@ -142,10 +223,37 @@ def _split_suffix(name: str) -> tuple[str, str]:
     return name, ""
 
 
-def get_unique_path(target_dir, filepath, reserved=None):
+def _extension_for(
+    file_name: str,
+    category_map: Mapping[str, str],
+) -> str:
+    """Return the longest configured extension that matches the filename.
+
+    This is what makes custom compound extensions such as ``.tar.gz`` work for
+    both category lookup and duplicate renaming. A file merely named ``.gz``
+    falls back to its normal single suffix.
+    """
+    lower = file_name.lower()
+    matches = [
+        extension
+        for extension in category_map
+        if lower.endswith(extension) and len(lower) > len(extension)
+    ]
+    if matches:
+        return max(matches, key=len)
+    return Path(file_name).suffix.lower()
+
+
+def get_unique_path(
+    target_dir: str | os.PathLike,
+    filepath: str | os.PathLike,
+    reserved: set[Path] | None = None,
+    compound_suffixes: Iterable[str] | None = None,
+) -> Path:
     reserved = reserved or set()
+    target_dir = Path(target_dir)
     filepath = Path(filepath)
-    base_name, ext = _split_suffix(filepath.name)
+    base_name, ext = _split_suffix(filepath.name, compound_suffixes)
     counter = 1
     new_path = target_dir / filepath.name
     while new_path.exists() or new_path in reserved:
@@ -172,7 +280,7 @@ def _same_path(first: Path, second: Path) -> bool:
         return first == second
 
 
-def _normalized(path) -> str:
+def _normalized(path: str | os.PathLike) -> str:
     return os.path.normcase(os.path.abspath(os.fspath(path)))
 
 
@@ -197,12 +305,18 @@ def _is_protected(file_path: Path) -> bool:
     return False
 
 
-def _matches_ignore_pattern(file_name: str, patterns) -> bool:
+def _matches_ignore_pattern(
+    file_name: str,
+    patterns: Iterable[str],
+) -> bool:
     name = file_name.lower()
     return any(fnmatch.fnmatch(name, pattern.lower()) for pattern in patterns)
 
 
-def _is_hidden_or_system(file_path: Path, stat_result) -> bool:
+def _is_hidden_or_system(
+    file_path: Path,
+    stat_result: os.stat_result,
+) -> bool:
     if file_path.name.startswith("."):
         return True
     attributes = getattr(stat_result, "st_file_attributes", 0)
@@ -222,8 +336,13 @@ def _has_partial_sibling(file_path: Path) -> bool:
     return False
 
 
-def _choose_destination(target_dir: Path, source: Path, duplicate_policy: str,
-                        reserved=None):
+def _choose_destination(
+    target_dir: Path,
+    source: Path,
+    duplicate_policy: str,
+    reserved: set[Path] | None = None,
+    compound_suffixes: Iterable[str] | None = None,
+) -> tuple[Path | None, bool, str | None]:
     """Return (destination, overwrite, skip_reason)."""
     reserved = reserved or set()
     destination = target_dir / source.name
@@ -243,10 +362,21 @@ def _choose_destination(target_dir: Path, source: Path, duplicate_policy: str,
             return None, False, "destination already reserved in this scan"
         return destination, True, None
 
-    return get_unique_path(target_dir, source, reserved), False, None
+    return (
+        get_unique_path(
+            target_dir, source, reserved, compound_suffixes=compound_suffixes
+        ),
+        False,
+        None,
+    )
 
 
-def _move_file(source: Path, destination: Path, overwrite: bool):
+def _move_file(
+    source: Path,
+    destination: Path,
+    overwrite: bool,
+    compound_suffixes: Iterable[str] | None = None,
+) -> Path | None:
     """Move and return the backup path when an old destination was replaced."""
     if not overwrite:
         move_no_overwrite(source, destination)
@@ -256,45 +386,72 @@ def _move_file(source: Path, destination: Path, overwrite: bool):
     if destination.exists():
         if destination.is_dir():
             raise IsADirectoryError(f"Destination is a directory: {destination}")
-        backup = get_unique_path(destination.parent, destination)
-        os.rename(destination, backup)
+        for _attempt in range(5):
+            candidate = get_unique_path(
+                destination.parent,
+                destination,
+                compound_suffixes=compound_suffixes,
+            )
+            try:
+                move_no_overwrite(destination, candidate)
+                backup = candidate
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise OSError(
+                f"Could not create backup for '{destination}'"
+            )
 
     try:
         move_no_overwrite(source, destination)
     except BaseException:
         if backup is not None and backup.exists() and not destination.exists():
-            os.rename(backup, destination)
+            move_no_overwrite(backup, destination)
         raise
     return backup
 
 
 def sort_folder(
-    folder,
-    use_chronological=True,
-    routing_map=None,
-    sort_by_extension=False,
-    active_projects=None,
-    duplicate_policy="rename",
-    ignore_patterns=None,
-    ignore_hidden=True,
-    min_file_age_seconds=10,
-    should_attempt=None,
-    is_stable=None,
-    on_moved=None,
-    on_error=None,
-    dry_run=False,
-):
+    folder: str | os.PathLike,
+    use_chronological: bool = True,
+    routing_map: Mapping[str, str] | None = None,
+    extension_map: Mapping[str, str] | None = None,
+    sort_by_extension: bool = False,
+    active_projects: list[dict[str, Any]] | Callable[[], list[dict[str, Any]]] | None = None,
+    duplicate_policy: str = "rename",
+    ignore_patterns: Iterable[str] | None = None,
+    ignore_hidden: bool = True,
+    min_file_age_seconds: int = 10,
+    should_attempt: Callable[[str], bool] | None = None,
+    is_stable: Callable[[Path, os.stat_result], bool] | None = None,
+    on_before_move: Callable[[dict[str, Any]], None] | None = None,
+    on_move_failed: Callable[[dict[str, Any], BaseException], None] | None = None,
+    on_moved: Callable[[dict[str, Any]], None] | None = None,
+    on_error: Callable[[Path, BaseException], None] | None = None,
+    on_folder_error: Callable[[Path, OSError], None] | None = None,
+    should_stop: Callable[[], bool] | None = None,
+    dry_run: bool = False,
+) -> list[dict[str, Any]]:
     folder = Path(folder)
     routing_map = routing_map or {}
     ignore_patterns = ignore_patterns or []
-    actions = []
-    reserved = set()
+    category_map = build_extension_map(extension_map)
+    compound_suffixes = tuple(category_map)
+    actions: list[dict[str, Any]] = []
+    reserved: set[Path] = set()
 
-    def projects():
+    def stopped() -> bool:
+        return should_stop is not None and should_stop()
+
+    def projects() -> list[dict[str, Any]]:
         nonlocal active_projects
         if callable(active_projects):
             active_projects = active_projects() or []
         return active_projects or []
+
+    if stopped():
+        return actions
 
     # iterdir() only looks at the top layer. os.scandir() lets us use the
     # stat data Windows already returned with the directory listing.
@@ -302,9 +459,21 @@ def sort_folder(
         entries = list(os.scandir(folder))
     except OSError as e:
         logger.error(f"Could not scan '{folder}': {e}")
+        if on_folder_error is not None:
+            try:
+                on_folder_error(folder, e)
+            except Exception as callback_error:  # noqa: BLE001
+                logger.error(
+                    f"Folder-error callback failed for '{folder}': "
+                    f"{callback_error}"
+                )
         return actions
 
     for entry in entries:
+        if stopped():
+            logger.info(f"Scan of '{folder}' stopped before all files were handled")
+            break
+
         file = Path(entry.path)
         try:
             if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
@@ -317,8 +486,9 @@ def sort_folder(
             if _is_protected(file):
                 continue
 
-            ext = file.suffix.lower()
-            if ext in IGNORED_EXTENSIONS or not ext:
+            ext = _extension_for(file.name, category_map)
+            last_suffix = file.suffix.lower()
+            if last_suffix in IGNORED_EXTENSIONS or not ext:
                 continue
 
             if _has_partial_sibling(file):
@@ -332,6 +502,13 @@ def sort_folder(
                 continue
 
             stat_result = entry.stat(follow_symlinks=False)
+
+            if stat_result.st_mtime > time.time() + FUTURE_MTIME_TOLERANCE_SECONDS:
+                logger.debug(
+                    f"Waiting for future-dated '{file.name}' "
+                    f"(mtime {datetime.datetime.fromtimestamp(stat_result.st_mtime)!s})"
+                )
+                continue
 
             if ignore_hidden and _is_hidden_or_system(file, stat_result):
                 logger.debug(f"Skipping '{file.name}' - hidden or system file")
@@ -350,12 +527,14 @@ def sort_folder(
                     )
                     continue
 
-            base_category = CATEGORIES.get(ext, "Others")
+            base_category = category_map.get(ext, "Others")
             custom_path = routing_map.get(base_category)
 
             # Build the target path
             if sort_by_extension:
-                ext_folder_name = sanitize_folder_name(ext.replace(".", "").upper())
+                ext_folder_name = sanitize_folder_name(
+                    ext.lstrip(".").replace(".", "_").upper()
+                )
                 target_dir = Path(custom_path) / ext_folder_name if custom_path else folder / ext_folder_name
             else:
                 target_dir = Path(custom_path) if custom_path else folder / sanitize_folder_name(base_category)
@@ -367,7 +546,9 @@ def sort_folder(
                 target_dir = target_dir / date_subfolder
 
             # Resolve dashboard metadata (project/client/doc-type) - this is
-            # purely informational and never changes target_dir above.
+            # purely informational and never changes target_dir above. The
+            # project list is fetched lazily, so a folder with no candidates
+            # never touches the dashboard database.
             doc_category, project_id, client_id, project_name = resolve_metadata(
                 file.name, projects()
             )
@@ -376,38 +557,17 @@ def sort_folder(
                 target_dir.mkdir(parents=True, exist_ok=True)
 
             destination, overwrite, skip_reason = _choose_destination(
-                target_dir, file, duplicate_policy, reserved
+                target_dir,
+                file,
+                duplicate_policy,
+                reserved,
+                compound_suffixes=compound_suffixes,
             )
-            if skip_reason:
+            if skip_reason or destination is None:
                 logger.debug(f"Skipping '{file.name}': {skip_reason}")
                 continue
 
-            backup_path = None
-            if dry_run:
-                reserved.add(destination)
-            else:
-                for _attempt in range(5):
-                    try:
-                        backup_path = _move_file(file, destination, overwrite)
-                        break
-                    except FileExistsError:
-                        # The target appeared after the exists() check. Rename
-                        # policy picks a fresh name; overwrite policy takes a
-                        # fresh backup and tries again.
-                        if duplicate_policy == "overwrite":
-                            continue
-                        destination = get_unique_path(
-                            target_dir, file, reserved
-                        )
-                    except BaseException:
-                        raise
-                else:
-                    raise OSError(
-                        f"Could not find a free destination for '{file.name}'"
-                    )
-                reserved.add(destination)
-
-            action = {
+            action: dict[str, Any] = {
                 "filename": file.name,
                 "source_path": str(file),
                 "dest_path": str(destination),
@@ -418,19 +578,73 @@ def sort_folder(
                 "client_id": client_id,
                 "project_name": project_name,
                 "overwrite": bool(overwrite),
-                "backup_path": str(backup_path) if backup_path else None,
+                "backup_path": None,
                 "dry_run": bool(dry_run),
             }
+
+            backup_path = None
+            if dry_run:
+                reserved.add(destination)
+            else:
+                if on_before_move is not None:
+                    on_before_move(action)
+                try:
+                    for _attempt in range(5):
+                        try:
+                            backup_path = _move_file(
+                                file,
+                                destination,
+                                overwrite,
+                                compound_suffixes=compound_suffixes,
+                            )
+                            break
+                        except FileExistsError:
+                            # The target appeared after the exists() check.
+                            # Rename policy picks a fresh name; overwrite
+                            # policy takes a fresh backup and tries again.
+                            if duplicate_policy == "overwrite":
+                                continue
+                            destination = get_unique_path(
+                                target_dir,
+                                file,
+                                reserved,
+                                compound_suffixes=compound_suffixes,
+                            )
+                            action["dest_path"] = str(destination)
+                    else:
+                        raise OSError(
+                            f"Could not find a free destination for '{file.name}'"
+                        )
+                except SortingAborted:
+                    raise
+                except BaseException as move_error:
+                    if on_move_failed is not None:
+                        try:
+                            on_move_failed(action, move_error)
+                        except Exception as callback_error:  # noqa: BLE001
+                            logger.error(
+                                f"Move-failure callback failed for "
+                                f"'{file.name}': {callback_error}"
+                            )
+                    raise
+                reserved.add(destination)
+
+            action["backup_path"] = str(backup_path) if backup_path else None
             actions.append(action)
             if on_moved is not None and not dry_run:
                 try:
                     on_moved(action)
+                except SortingAborted:
+                    raise
                 except Exception as callback_error:  # noqa: BLE001
                     # A bookkeeping failure must never prevent other files
-                    # from being organized.
+                    # from being organized. History is written before the
+                    # move, so a completed move still has an undo record.
                     logger.error(
                         f"Move callback failed for '{file.name}': {callback_error}"
                     )
+        except SortingAborted:
+            raise
         except PermanentMoveError as e:
             logger.error(f"Cannot organize '{file.name}': {e}")
             if on_error is not None:

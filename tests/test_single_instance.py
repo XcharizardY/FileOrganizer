@@ -1,6 +1,6 @@
 from PyQt6.QtCore import QLockFile
 
-import main
+import fileorganizer.main as main
 
 
 def test_instance_lock_blocks_second_copy(tmp_path, monkeypatch):

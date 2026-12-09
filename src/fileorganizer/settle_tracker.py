@@ -13,6 +13,8 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from .ai_sorter import FUTURE_MTIME_TOLERANCE_SECONDS
+
 
 @dataclass
 class _Observation:
@@ -35,10 +37,15 @@ class SettleTracker:
         return os.path.normcase(os.path.abspath(os.fspath(path)))
 
     def is_stable(self, path: str | os.PathLike, stat_result) -> bool:
+        now = self._clock()
+        # A future timestamp would otherwise bypass every age check and place
+        # the file in a future chronological folder.
+        if stat_result.st_mtime > now + FUTURE_MTIME_TOLERANCE_SECONDS:
+            return False
         if self.min_file_age_seconds <= 0:
             return True
 
-        age = self._clock() - stat_result.st_mtime
+        age = now - stat_result.st_mtime
         if age < self.min_file_age_seconds:
             self._observations[self.key(path)] = _Observation(
                 stat_result.st_size, stat_result.st_mtime_ns

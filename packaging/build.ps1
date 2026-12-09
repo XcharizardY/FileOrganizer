@@ -21,6 +21,12 @@ try {
         if ($LASTEXITCODE -ne 0) {
             throw "Ruff failed with exit code $LASTEXITCODE"
         }
+
+        Write-Host "Running mypy..."
+        python -m mypy
+        if ($LASTEXITCODE -ne 0) {
+            throw "mypy failed with exit code $LASTEXITCODE"
+        }
     }
 
     Write-Host "Building FileOrganizerStealth with PyInstaller..."

@@ -1,0 +1,1 @@
+"""FileOrganizerStealth application package."""

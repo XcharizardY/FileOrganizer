@@ -5,8 +5,8 @@ from __future__ import annotations
 import datetime
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QUrl
-from PyQt6.QtGui import QDesktopServices
+from PyQt6.QtCore import Qt, QThread, QUrl, pyqtSignal
+from PyQt6.QtGui import QCloseEvent, QDesktopServices
 from PyQt6.QtWidgets import (
     QDialog,
     QHBoxLayout,
@@ -19,17 +19,62 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 
-from logger_setup import get_logger
+from .history import UndoResult
+from .logger_setup import get_logger
 
 STATUS_LABELS = {
     "MOVED": "Moved",
     "UNDONE": "Undone",
     "MISSING": "Missing",
     "CHANGED": "Changed",
+    "PENDING": "Interrupted",
 }
-UNDOABLE_STATUSES = {"MOVED", "MISSING", "CHANGED"}
+UNDOABLE_STATUSES = {"MOVED", "MISSING", "CHANGED", "PENDING"}
 
 logger = get_logger()
+
+
+class UndoWorker(QThread):
+    """Run one or more undo operations without blocking the interface.
+
+    The dashboard callback is invoked from this worker too, so a slow or
+    network-hosted dashboard database cannot freeze the tray.
+    """
+
+    completed = pyqtSignal(object)
+
+    def __init__(
+        self,
+        history,
+        record_ids: list[int],
+        on_undone=None,
+        force: bool = False,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.history = history
+        self.record_ids = list(record_ids)
+        self.on_undone = on_undone
+        self.force = force
+
+    def run(self) -> None:
+        results: list[tuple[int, UndoResult]] = []
+        for record_id in self.record_ids:
+            try:
+                result = self.history.undo(record_id, force=self.force)
+            except Exception as error:
+                logger.exception(f"Unexpected undo failure for record {record_id}")
+                result = UndoResult(
+                    False, f"Could not undo the move: {error}", "ERROR"
+                )
+            if result.success and self.on_undone is not None:
+                try:
+                    record = self.history.get(record_id)
+                    self.on_undone(record or {"id": record_id})
+                except Exception as error:  # noqa: BLE001
+                    logger.warning(f"Post-undo callback failed: {error}")
+            results.append((record_id, result))
+        self.completed.emit(results)
 
 
 def _local_time(value) -> str:
@@ -52,6 +97,11 @@ class HistoryDialog(QDialog):
         self.on_undone = on_undone
         self.records = {}
         self.limit = 200
+        self._more_available = False
+        self._undo_worker: UndoWorker | None = None
+        self._pending_force_id: int | None = None
+        self._force_mode = False
+        self._question_active = False
 
         self.setWindowTitle("FileOrganizerStealth - Move History")
         self.setMinimumSize(820, 460)
@@ -123,13 +173,16 @@ class HistoryDialog(QDialog):
         )
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
-        self.table.verticalHeader().setVisible(False)
+        vertical_header = self.table.verticalHeader()
+        if vertical_header is not None:
+            vertical_header.setVisible(False)
         header_view = self.table.horizontalHeader()
-        header_view.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        header_view.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        header_view.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        header_view.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        header_view.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        if header_view is not None:
+            header_view.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+            header_view.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+            header_view.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+            header_view.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+            header_view.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         self.table.itemSelectionChanged.connect(self._update_buttons)
         layout.addWidget(self.table, stretch=1)
 
@@ -194,9 +247,8 @@ class HistoryDialog(QDialog):
                 self.table.setItem(row_index, column, item)
 
         self.table.resizeRowsToContents()
-        self.btn_more.setEnabled(
-            self.history.count() > len(records)
-        )
+        self._more_available = self.history.count() > len(records)
+        self.btn_more.setEnabled(self._more_available and not self._busy)
         self._update_buttons()
 
     def show_older(self):
@@ -204,7 +256,10 @@ class HistoryDialog(QDialog):
         self.refresh()
 
     def _selected_record(self):
-        selected = self.table.selectionModel().selectedRows()
+        selection = self.table.selectionModel()
+        if selection is None:
+            return None
+        selected = selection.selectedRows()
         if not selected:
             return None
         item = self.table.item(selected[0].row(), 0)
@@ -212,43 +267,130 @@ class HistoryDialog(QDialog):
             return None
         return self.records.get(item.data(Qt.ItemDataRole.UserRole))
 
+    @property
+    def _busy(self) -> bool:
+        return self._undo_worker is not None
+
     def _update_buttons(self):
         record = self._selected_record()
+        busy = self._busy
         can_undo = bool(record and record.get("status") in UNDOABLE_STATUSES)
-        self.btn_undo.setEnabled(can_undo)
+        self.btn_undo.setEnabled(can_undo and not busy)
+        self.btn_undo_all.setEnabled(not busy)
         self.btn_allow.setEnabled(
-            bool(record and record.get("status") == "UNDONE")
+            bool(record and record.get("status") == "UNDONE") and not busy
         )
+        self.btn_allow_all.setEnabled(not busy)
         destination_text = record.get("dest_path") if record else ""
         self.btn_open.setEnabled(
             bool(destination_text and Path(destination_text).parent.exists())
         )
+        self.btn_more.setEnabled(not busy and self._more_available)
+        self.btn_refresh.setEnabled(not busy)
+        self.btn_close.setEnabled(not busy)
+
+    def reject(self) -> None:
+        # Destroying a QThread while it is running kills the process. Keep the
+        # dialog open until the current undo finishes.
+        if self._busy or self._question_active:
+            return
+        super().reject()
+
+    def closeEvent(self, event: QCloseEvent | None) -> None:
+        # QDialog.closeEvent may bypass reject() when the window X is used.
+        # Ignoring the event is the only safe way to keep the worker alive.
+        if event is None:
+            return
+        if self._busy or self._question_active:
+            event.ignore()
+            return
+        super().closeEvent(event)
+
+    def _start_undo(self, record_ids: list[int], force: bool = False) -> None:
+        if self._busy:
+            return
+        self._force_mode = force
+        self._pending_force_id = None
+        worker = UndoWorker(
+            self.history,
+            record_ids,
+            on_undone=self.on_undone,
+            force=force,
+            parent=self,
+        )
+        worker.completed.connect(self._undo_completed)
+        worker.finished.connect(self._undo_worker_finished)
+        self._undo_worker = worker
+        self._update_buttons()
+        worker.start()
+
+    def _undo_completed(self, results) -> None:
+        if not results:
+            return
+        if (
+            len(results) == 1
+            and not self._force_mode
+            and results[0][1].status == "CHANGED"
+        ):
+            record_id = results[0][0]
+            # The queued finished signal can arrive while this modal question
+            # is running. Track the prompt so the handler does not clear the
+            # worker state before the answer is known.
+            self._question_active = True
+            try:
+                answer = QMessageBox.question(
+                    self,
+                    "File Changed",
+                    "The destination file changed after it was moved.\n\n"
+                    "Restore it anyway? This replaces the current destination "
+                    "file with the changed version at the original location.",
+                )
+            finally:
+                self._question_active = False
+            if answer == QMessageBox.StandardButton.Yes:
+                if self._undo_worker is None:
+                    self._start_undo([record_id], force=True)
+                else:
+                    self._pending_force_id = record_id
+            else:
+                self._force_mode = False
+                if self._undo_worker is None:
+                    self.refresh()
+                    self._update_buttons()
+            return
+
+        if len(results) == 1:
+            _record_id, result = results[0]
+            QMessageBox.information(self, "Undo Move", result.message)
+            return
+
+        restored = sum(1 for _record_id, result in results if result.success)
+        failed = len(results) - restored
+        QMessageBox.information(
+            self,
+            "Undo Moves",
+            f"Restored {restored} file(s). {failed} could not be restored.",
+        )
+
+    def _undo_worker_finished(self) -> None:
+        self._undo_worker = None
+        if self._question_active:
+            return
+        if self._pending_force_id is not None:
+            record_id = self._pending_force_id
+            self._pending_force_id = None
+            self._start_undo([record_id], force=True)
+            return
+        self._force_mode = False
+        self.refresh()
+        self._update_buttons()
 
     def undo_selected(self):
         record = self._selected_record()
         if not record:
             QMessageBox.information(self, "Undo Move", "Select a move to undo.")
             return
-
-        success, message = self.history.undo(record["id"])
-        if not success and "changed" in message.lower():
-            answer = QMessageBox.question(
-                self,
-                "File Changed",
-                "The destination file changed after it was moved.\n\n"
-                "Restore it anyway? This replaces the current destination "
-                "file with the changed version at the original location.",
-            )
-            if answer == QMessageBox.StandardButton.Yes:
-                success, message = self.history.undo(record["id"], force=True)
-
-        if success and self.on_undone:
-            try:
-                self.on_undone(record)
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"Post-undo callback failed: {e}")
-        QMessageBox.information(self, "Undo Move", message)
-        self.refresh()
+        self._start_undo([int(record["id"])])
 
     def undo_all_listed(self):
         candidates = [
@@ -270,26 +412,7 @@ class HistoryDialog(QDialog):
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
-
-        restored = 0
-        failed = 0
-        for record in candidates:
-            success, _message = self.history.undo(record["id"])
-            if success:
-                restored += 1
-                if self.on_undone:
-                    try:
-                        self.on_undone(record)
-                    except Exception as e:  # noqa: BLE001
-                        logger.warning(f"Post-undo callback failed: {e}")
-            else:
-                failed += 1
-        QMessageBox.information(
-            self,
-            "Undo Moves",
-            f"Restored {restored} file(s). {failed} could not be restored.",
-        )
-        self.refresh()
+        self._start_undo([int(record["id"]) for record in candidates])
 
     def allow_resorting(self):
         record = self._selected_record()

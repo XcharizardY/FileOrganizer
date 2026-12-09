@@ -1,6 +1,6 @@
 from pathlib import Path
 
-import app_paths
+import fileorganizer.app_paths as app_paths
 
 
 def test_app_data_dir_uses_appdata(tmp_path, monkeypatch):

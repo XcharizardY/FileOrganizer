@@ -13,9 +13,10 @@ import contextlib
 import errno
 import os
 import shutil
+import stat
 import tempfile
 
-from logger_setup import get_logger
+from .logger_setup import get_logger
 
 logger = get_logger()
 
@@ -48,6 +49,27 @@ def _ensure_absent(destination: str) -> None:
         raise FileExistsError(errno.EEXIST, "Destination already exists", destination)
 
 
+def remove_file(path: str | os.PathLike) -> None:
+    """Remove a file, clearing a read-only attribute on Windows if needed.
+
+    Files copied with ``shutil.copystat`` can inherit the read-only bit. A
+    failed cleanup must not leave duplicate copies or an unrecoverable backup,
+    so retry once after making the file writable.
+    """
+    target = os.fspath(path)
+    try:
+        os.unlink(target)
+    except PermissionError:
+        os.chmod(target, stat.S_IWRITE)
+        os.unlink(target)
+
+
+def _remove_if_present(path: str) -> None:
+    if os.path.exists(path):
+        with contextlib.suppress(OSError):
+            remove_file(path)
+
+
 def _same_volume(source: str, destination: str) -> bool:
     try:
         return os.stat(source).st_dev == os.stat(os.path.dirname(destination)).st_dev
@@ -59,25 +81,13 @@ def _link_or_rename_exclusive(source: str, destination: str) -> None:
     """Atomically create ``destination`` from ``source``, failing if it exists.
 
     Windows ``os.rename`` already refuses an existing destination. POSIX
-    ``os.rename`` overwrites, so a hard link is used there instead. The link
-    is removed by the caller once the destination has been created.
+    ``os.rename`` overwrites, so a hard link is used there instead.
     """
     if os.name == "nt":
         os.rename(source, destination)
         return
 
-    try:
-        os.link(source, destination)
-    except OSError as error:
-        if error.errno in {
-            errno.EXDEV,
-            errno.EPERM,
-            errno.EMLINK,
-            errno.ENOTSUP,
-            errno.EOPNOTSUPP,
-        }:
-            raise
-        raise
+    os.link(source, destination)
     os.unlink(source)
 
 
@@ -114,8 +124,7 @@ def _copy_to_temp(source: str, destination: str) -> str:
     except BaseException:
         with contextlib.suppress(OSError):
             os.close(handle)
-        with contextlib.suppress(OSError):
-            os.unlink(temp_path)
+        _remove_if_present(temp_path)
         raise
 
 
@@ -127,19 +136,17 @@ def _move_across_volumes(source: str, destination: str) -> None:
         _link_or_rename_exclusive(temp_path, destination)
         destination_created = True
     finally:
-        if os.path.exists(temp_path):
-            with contextlib.suppress(OSError):
-                os.unlink(temp_path)
+        _remove_if_present(temp_path)
 
     try:
-        os.unlink(source)
+        remove_file(source)
     except OSError:
         # The source could not be removed. Leaving both copies is exactly the
         # duplicate-copy bug this module exists to prevent, so remove the new
         # copy (the source is still intact) and report the failure.
         if destination_created:
             try:
-                os.unlink(destination)
+                remove_file(destination)
             except OSError as cleanup_error:
                 logger.error(
                     f"Could not remove duplicate destination '{destination}' "

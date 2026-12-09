@@ -1,4 +1,4 @@
-import startup_manager
+import fileorganizer.startup_manager as startup_manager
 
 
 def test_launch_target_uses_executable_when_frozen(monkeypatch):

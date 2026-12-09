@@ -72,17 +72,18 @@ class RetryTracker:
             entry = self._entries.get(key)
             if entry is None:
                 return True
-            if entry.failed:
-                return False
 
             size, mtime_ns = self._signature(path)
             if size is not None and (
                 size != entry.size or mtime_ns != entry.mtime_ns
             ):
                 # The file changed while it was waiting, so it is probably
-                # still being written. Give it a fresh attempt immediately.
+                # still being written. Give it a fresh attempt immediately,
+                # even after the retry limit marked it failed.
                 self._entries.pop(key, None)
                 return True
+            if entry.failed:
+                return False
 
             return self._clock() >= entry.next_attempt
 
@@ -109,6 +110,25 @@ class RetryTracker:
                 failed=failed,
             )
             return attempts, delay
+
+    def record_permanent_failure(
+        self,
+        path: str | os.PathLike,
+        error: BaseException | str,
+    ) -> None:
+        key = self.key(path)
+        now = self._clock()
+        with self._lock:
+            size, mtime_ns = self._signature(path)
+            self._entries[key] = RetryEntry(
+                attempts=self._max_attempts,
+                next_attempt=float("inf"),
+                last_error=str(error),
+                size=size,
+                mtime_ns=mtime_ns,
+                failed_at=now,
+                failed=True,
+            )
 
     def record_success(self, path: str | os.PathLike) -> None:
         with self._lock:

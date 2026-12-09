@@ -1,6 +1,6 @@
 import os
 
-from settle_tracker import SettleTracker
+from fileorganizer.settle_tracker import SettleTracker
 
 
 def _stat(path):

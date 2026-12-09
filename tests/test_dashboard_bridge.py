@@ -1,6 +1,6 @@
 import sqlite3
 
-from dashboard_bridge import DashboardBridge
+from fileorganizer.dashboard_bridge import DashboardBridge
 
 
 def _create_dashboard_db(path):
@@ -119,3 +119,73 @@ def test_null_project_status_is_treated_as_active(tmp_path):
     assert "Nullable" in {
         project["project_name"] for project in bridge.get_active_projects()
     }
+
+
+def test_mark_restored_updates_matching_document_row(tmp_path):
+    db_path = tmp_path / "freelance.db"
+    _create_dashboard_db(db_path)
+    bridge = DashboardBridge(str(db_path))
+
+    bridge.log_document(
+        project_id=1,
+        client_id=1,
+        file_name="Acme invoice.pdf",
+        dest_path="C:/Docs/Acme invoice.pdf",
+        category="INVOICE",
+        file_type=".pdf",
+    )
+    bridge.mark_restored("C:/Docs/Acme invoice.pdf", "C:/Downloads/Acme invoice.pdf")
+
+    conn = sqlite3.connect(db_path)
+    try:
+        row = conn.execute(
+            "SELECT file_path, status FROM project_documents"
+        ).fetchone()
+    finally:
+        conn.close()
+
+    assert row == ("C:/Downloads/Acme invoice.pdf", "RESTORED")
+
+
+def test_mark_restored_uses_the_history_row_id_not_just_the_path(tmp_path):
+    db_path = tmp_path / "freelance.db"
+    _create_dashboard_db(db_path)
+    bridge = DashboardBridge(str(db_path))
+    first_row = bridge.log_document(
+        project_id=1,
+        client_id=1,
+        file_name="first.pdf",
+        dest_path="C:/Docs/shared.pdf",
+        category="GENERAL",
+        file_type=".pdf",
+    )
+    bridge.log_document(
+        project_id=1,
+        client_id=1,
+        file_name="second.pdf",
+        dest_path="C:/Docs/shared.pdf",
+        category="GENERAL",
+        file_type=".pdf",
+    )
+    assert first_row is not None
+
+    assert (
+        bridge.mark_restored(
+            "C:/Docs/shared.pdf",
+            "C:/Downloads/first.pdf",
+            row_id=first_row,
+        )
+        is True
+    )
+
+    conn = sqlite3.connect(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT id, file_path, status FROM project_documents ORDER BY id"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    assert rows[0] == (first_row, "C:/Downloads/first.pdf", "RESTORED")
+    assert rows[1][1] == "C:/Docs/shared.pdf"
+    assert rows[1][2] == "NEW"

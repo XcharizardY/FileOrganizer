@@ -1,6 +1,6 @@
 import sqlite3
 
-from history import MoveHistory
+from fileorganizer.history import MoveHistory
 
 
 def _make_history(tmp_path, max_rows=1000):
@@ -33,7 +33,7 @@ def test_undo_restores_file_to_original_folder(tmp_path):
     destination.write_text("demo", encoding="utf-8")
     record_id = history.record_move(str(source), str(destination), "Documents", ".pdf")
 
-    success, message = history.undo(record_id)
+    success, message, _status = history.undo(record_id)
 
     assert success is True
     assert "Restored" in message
@@ -68,7 +68,7 @@ def test_undo_refuses_when_destination_changed(tmp_path):
     record_id = history.record_move(str(source), str(destination), "Documents", ".pdf")
     destination.write_text("a completely different file", encoding="utf-8")
 
-    success, message = history.undo(record_id)
+    success, message, _status = history.undo(record_id)
 
     assert success is False
     assert "changed" in message
@@ -94,7 +94,7 @@ def test_legacy_rows_without_signature_can_be_undone(tmp_path):
             (record_id,),
         )
 
-    success, _message = history.undo(record_id)
+    success, _message, _status = history.undo(record_id)
 
     assert success is True
     assert source.is_file()
@@ -136,7 +136,7 @@ def test_undo_refuses_when_destination_is_missing(tmp_path):
     destination = tmp_path / "Docs" / "report.pdf"
     record_id = history.record_move(str(source), str(destination), "Documents", ".pdf")
 
-    success, message = history.undo(record_id)
+    success, message, _status = history.undo(record_id)
 
     assert success is False
     assert "no longer exists" in message
@@ -155,7 +155,7 @@ def test_undo_refuses_when_original_path_is_occupied(tmp_path):
     destination.write_text("old", encoding="utf-8")
     record_id = history.record_move(str(source), str(destination), "Documents", ".pdf")
 
-    success, message = history.undo(record_id)
+    success, message, _status = history.undo(record_id)
 
     assert success is False
     assert "already exists" in message
@@ -171,7 +171,7 @@ def test_undo_refuses_when_original_folder_is_missing(tmp_path):
     destination.write_text("demo", encoding="utf-8")
     record_id = history.record_move(str(source), str(destination), "Documents", ".pdf")
 
-    success, message = history.undo(record_id)
+    success, message, _status = history.undo(record_id)
 
     assert success is False
     assert "folder no longer exists" in message
@@ -190,7 +190,7 @@ def test_undo_twice_is_refused(tmp_path):
     record_id = history.record_move(str(source), str(destination), "Documents", ".pdf")
 
     assert history.undo(record_id)[0] is True
-    success, message = history.undo(record_id)
+    success, message, _status = history.undo(record_id)
 
     assert success is False
     assert "already been undone" in message
@@ -213,7 +213,7 @@ def test_history_is_pruned_to_max_rows(tmp_path):
 def test_unknown_undo_record_is_refused(tmp_path):
     history = _make_history(tmp_path)
 
-    success, message = history.undo(9999)
+    success, message, _status = history.undo(9999)
 
     assert success is False
     assert "not found" in message
@@ -237,6 +237,25 @@ def test_undo_records_a_persistent_sort_exclusion(tmp_path):
     assert history.is_excluded(source) is False
 
 
+def test_undo_exclusion_survives_a_new_history_instance(tmp_path):
+    history = _make_history(tmp_path)
+    downloads = tmp_path / "Downloads"
+    docs = tmp_path / "Docs"
+    downloads.mkdir()
+    docs.mkdir()
+    source = downloads / "report.pdf"
+    destination = docs / "report.pdf"
+    destination.write_text("demo", encoding="utf-8")
+    record_id = history.record_move(str(source), str(destination), "Documents", ".pdf")
+    assert history.undo(record_id)[0] is True
+    history.close()
+
+    reopened = MoveHistory(history.db_path)
+
+    assert reopened.is_excluded(source) is True
+    reopened.close()
+
+
 def test_undo_with_force_restores_changed_destination(tmp_path):
     history = _make_history(tmp_path)
     downloads = tmp_path / "Downloads"
@@ -252,7 +271,7 @@ def test_undo_with_force_restores_changed_destination(tmp_path):
     assert history.undo(record_id)[0] is False
     assert history.recent()[0]["status"] == "CHANGED"
 
-    success, message = history.undo(record_id, force=True)
+    success, message, _status = history.undo(record_id, force=True)
 
     assert success is True
     assert source.read_text(encoding="utf-8") == "changed at the destination"
@@ -274,7 +293,7 @@ def test_undo_restores_overwrite_backup(tmp_path):
         str(source), str(destination), "Documents", ".pdf", backup_path=str(backup)
     )
 
-    success, message = history.undo(record_id)
+    success, message, _status = history.undo(record_id)
 
     assert success is True
     assert source.read_text(encoding="utf-8") == "new"
@@ -295,7 +314,7 @@ def test_missing_destination_can_be_retried(tmp_path):
     mtime_ns = destination.stat().st_mtime_ns
     destination.unlink()
 
-    success, message = history.undo(record_id)
+    success, message, _status = history.undo(record_id)
     assert success is False
     assert "no longer exists" in message
     assert history.recent()[0]["status"] == "MISSING"
@@ -342,3 +361,42 @@ def test_schema_migration_adds_backup_column_and_exclusions(tmp_path):
 
     assert {"file_size", "mtime_ns", "backup_path"} <= columns
     assert "sort_exclusions" in tables
+
+
+def test_pruning_removes_the_pruned_overwrite_backup(tmp_path):
+    history = _make_history(tmp_path, max_rows=1)
+    docs = tmp_path / "Docs"
+    docs.mkdir()
+    backup = docs / "report (1).pdf"
+    backup.write_text("old", encoding="utf-8")
+
+    history.record_move(
+        str(tmp_path / "Downloads" / "report.pdf"),
+        str(docs / "report.pdf"),
+        "Documents",
+        ".pdf",
+        backup_path=str(backup),
+    )
+    history.record_move(
+        str(tmp_path / "Downloads" / "newer.pdf"),
+        str(docs / "newer.pdf"),
+        "Documents",
+        ".pdf",
+    )
+
+    assert not backup.exists()
+    assert len(history.recent()) == 1
+
+
+def test_dashboard_row_id_is_stored_and_returned(tmp_path):
+    history = _make_history(tmp_path)
+    record_id = history.record_move(
+        "C:/Downloads/a.pdf", "C:/Docs/a.pdf", "Documents", ".pdf"
+    )
+
+    assert record_id is not None
+    assert history.set_dashboard_row(record_id, 42) is True
+
+    record = history.get(record_id)
+    assert record is not None
+    assert record["dashboard_row_id"] == 42

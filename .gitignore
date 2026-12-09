@@ -224,3 +224,4 @@ history.db*
 # Local user configuration (copy config.example.json to config.json if needed)
 config.json
 config.json.bak
+config.json.corrupt-*.bak

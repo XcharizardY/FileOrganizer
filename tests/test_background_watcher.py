@@ -1,9 +1,10 @@
+from dataclasses import replace
 from pathlib import Path
 
-import ai_sorter
-from background_watcher import BackgroundWatcher
-from config_store import AppConfig
-from history import MoveHistory
+import fileorganizer.ai_sorter as ai_sorter
+from fileorganizer.background_watcher import BackgroundWatcher
+from fileorganizer.config_store import AppConfig
+from fileorganizer.history import MoveHistory
 
 
 def _config(tmp_path, routing_map=None):
@@ -53,6 +54,22 @@ def test_scan_once_moves_file_and_records_history(tmp_path):
     assert records[0]["dest_path"] == str(destination)
     assert records[0]["file_name"] == "report.pdf"
     assert statuses == [(0, 0, "", "")]
+
+
+def test_scan_once_uses_custom_extension_map(tmp_path):
+    config = replace(
+        _config(tmp_path),
+        extension_map={".psd": "Documents"},
+    )
+    downloads = Path(config.watch_folders[0])
+    source = downloads / "mockup.psd"
+    source.write_text("demo", encoding="utf-8")
+
+    watcher = BackgroundWatcher(config)
+    watcher.scan_once()
+
+    assert (tmp_path / "Docs" / "mockup.psd").is_file()
+    assert not source.exists()
 
 
 def test_scan_once_skips_missing_watch_folders(tmp_path):
@@ -198,14 +215,15 @@ def test_undo_then_scan_does_not_move_restored_file_again(tmp_path):
     assert not (docs / "report.pdf").exists()
 
 
-def test_history_write_failure_pauses_further_moves(tmp_path, monkeypatch):
+def test_history_write_failure_pauses_before_moves(tmp_path, monkeypatch):
     config = _config(tmp_path)
     downloads = Path(config.watch_folders[0])
     for name in ("a.pdf", "b.pdf"):
         (downloads / name).write_text("demo", encoding="utf-8")
 
     history = MoveHistory(str(tmp_path / "history.db"))
-    monkeypatch.setattr(history, "record_move", lambda **kwargs: None)
+    # A failed pre-move history write must abort before any file moves.
+    monkeypatch.setattr(history, "begin_move", lambda **kwargs: None)
     statuses = []
     watcher = BackgroundWatcher(
         config,
@@ -216,13 +234,96 @@ def test_history_write_failure_pauses_further_moves(tmp_path, monkeypatch):
     )
 
     moved_first = watcher.scan_once()
-    assert len(moved_first) == 1
+    assert moved_first == []
     assert watcher.history_failed is True
     assert "history" in statuses[-1][2].lower()
 
     moved_second = watcher.scan_once()
     assert moved_second == []
-    assert len(list(downloads.glob("*.pdf"))) == 1
+    assert len(list(downloads.glob("*.pdf"))) == 2
+
+
+def test_history_row_is_pending_while_the_move_runs(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    downloads = Path(config.watch_folders[0])
+    (downloads / "report.pdf").write_text("demo", encoding="utf-8")
+    history = MoveHistory(str(tmp_path / "history.db"))
+    watcher = BackgroundWatcher(config, history=history)
+    real_move = ai_sorter.move_no_overwrite
+    observed = []
+
+    def moving(source_path, destination_path):
+        rows = history.recent()
+        observed.append(
+            (
+                rows[0]["status"],
+                Path(source_path).is_file(),
+                Path(destination_path).exists(),
+            )
+        )
+        return real_move(source_path, destination_path)
+
+    monkeypatch.setattr(ai_sorter, "move_no_overwrite", moving)
+
+    moved = watcher.scan_once()
+
+    assert len(moved) == 1
+    assert observed == [("PENDING", True, False)]
+    assert history.recent()[0]["status"] == "MOVED"
+
+
+def test_dashboard_bridge_reconnects_when_database_appears(tmp_path):
+    import sqlite3
+
+    config = replace(
+        _config(tmp_path), dashboard_db_path=str(tmp_path / "freelance.db")
+    )
+    watcher = BackgroundWatcher(config)
+
+    watcher._ensure_bridge()
+    assert watcher.bridge is None
+
+    db_path = tmp_path / "freelance.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE clients (id INTEGER PRIMARY KEY, name TEXT);
+        CREATE TABLE projects (
+            id INTEGER PRIMARY KEY, name TEXT, client_id INTEGER, status TEXT
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+    watcher._bridge_retry_at = 0.0
+
+    watcher._ensure_bridge()
+
+    assert watcher.bridge is not None
+
+
+def test_unreadable_folder_is_reported_in_tray_status(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    downloads = Path(config.watch_folders[0])
+    statuses = []
+    watcher = BackgroundWatcher(
+        config,
+        on_status=lambda waiting, failed, error, missing: statuses.append(
+            missing
+        ),
+    )
+    real_scandir = ai_sorter.os.scandir
+
+    def failing_scandir(path):
+        if Path(path) == downloads:
+            raise PermissionError("access denied")
+        return real_scandir(path)
+
+    monkeypatch.setattr(ai_sorter.os, "scandir", failing_scandir)
+
+    watcher.scan_once()
+
+    assert "access denied" in statuses[-1]
 
 
 def test_missing_watch_folder_is_reported(tmp_path):
@@ -242,3 +343,56 @@ def test_missing_watch_folder_is_reported(tmp_path):
     watcher.scan_once()
 
     assert str(missing) in statuses[-1]
+
+
+def test_permanent_move_error_stops_retrying_and_reports_failed(tmp_path, monkeypatch):
+    from fileorganizer.safe_move import PermanentMoveError
+
+    config = _config(tmp_path)
+    downloads = Path(config.watch_folders[0])
+    (downloads / "too_long.pdf").write_text("demo", encoding="utf-8")
+
+    attempts = []
+
+    def fail_permanently(_source, _destination):
+        attempts.append(1)
+        raise PermanentMoveError("Path is too long for Windows")
+
+    monkeypatch.setattr(ai_sorter, "move_no_overwrite", fail_permanently)
+
+    statuses = []
+    watcher = BackgroundWatcher(
+        config,
+        on_status=lambda waiting, failed, error, missing: statuses.append(
+            (waiting, failed, error, missing)
+        ),
+    )
+
+    assert watcher.scan_once() == []
+    assert watcher.scan_once() == []
+    assert attempts == [1]
+    assert statuses[-1][0] == 0
+    assert statuses[-1][1] == 1
+    assert "too long" in statuses[-1][2].lower()
+
+
+def test_unsafe_watch_folder_is_ignored(tmp_path):
+    unsafe_watch = Path.cwd().anchor
+    safe_watch = tmp_path / "Downloads"
+    safe_watch.mkdir()
+    docs = tmp_path / "Docs"
+    (safe_watch / "report.pdf").write_text("demo", encoding="utf-8")
+
+    config = AppConfig(
+        watch_folders=[unsafe_watch, str(safe_watch)],
+        use_chronological=False,
+        routing_map={"Documents": str(docs)},
+        min_file_age_seconds=0,
+    )
+    watcher = BackgroundWatcher(config)
+
+    assert len(watcher.invalid_watch_folders) == 1
+    assert watcher.watch_folders == [str(safe_watch)]
+    moved = watcher.scan_once()
+    assert [item["filename"] for item in moved] == ["report.pdf"]
+    assert (docs / "report.pdf").is_file()
