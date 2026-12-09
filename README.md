@@ -1,4 +1,4 @@
-# FileOrganizerStealth
+# FileOrganizer
 
 A quiet Windows tray utility built with PyQt6. It watches folders such as
 Downloads, waits for new files to settle, and moves them into the destinations
@@ -31,7 +31,7 @@ system tray and reports through tray notifications and a local log.
 - Optional launch at Windows login, written only when the setting changes
 - Optional FreelanceDashboard link that logs only files matched to a project
 - Rotating local log, move history, and settings stored in
-  `%APPDATA%\FileOrganizerStealth`
+  `%APPDATA%\FileOrganizer`
 - Packaged Windows build with PyInstaller, plus an optional Inno Setup
   installer
 
@@ -64,7 +64,7 @@ On first run, the app opens Settings. Add at least one watch folder and set the
 destinations you want. Saving starts the watcher immediately.
 
 Existing project-root `config.json`, `history.db`, and `stealth_organizer.log`
-files are copied into `%APPDATA%\FileOrganizerStealth` once. This migration is
+files are copied into `%APPDATA%\FileOrganizer` once. This migration is
 marked as complete so deleting the AppData copy later does not silently restore
 an old repository copy.
 
@@ -123,7 +123,7 @@ when you intentionally want to package without those checks.
 The executable is written to:
 
 ```text
-dist\FileOrganizerStealth\FileOrganizerStealth.exe
+dist\FileOrganizer\FileOrganizer.exe
 ```
 
 To compile the installer, install [Inno Setup 6](https://jrsoftware.org/isinfo.php)
@@ -133,12 +133,12 @@ and run:
 powershell -ExecutionPolicy Bypass -File packaging\build.ps1 -Installer
 ```
 
-The installer is written to `dist\installer\FileOrganizerStealth-Setup.exe`. It
-installs per user under `%LOCALAPPDATA%\Programs\FileOrganizerStealth`, uses the
+The installer is written to `dist\installer\FileOrganizer-Setup.exe`. It
+installs per user under `%LOCALAPPDATA%\Programs\FileOrganizer`, uses the
 same named mutex as the running app, and removes the launch-at-login registry
 value during uninstall. Your settings and move history are kept.
 
-The build uses `assets\FileOrganizerStealth.ico`. Regenerate the tray and icon
+The build uses `assets\FileOrganizer.ico`. Regenerate the tray and icon
 assets from the master PNG with:
 
 ```powershell
@@ -170,7 +170,7 @@ dashboard matching, and offscreen GUI/tray smoke tests. The GUI tests use Qt's
 
 ## Configuration
 
-Settings normally live in `%APPDATA%\FileOrganizerStealth\config.json` and are
+Settings normally live in `%APPDATA%\FileOrganizer\config.json` and are
 managed by the Settings dialog. A generic template is committed as
 `config.example.json`; the real config is intentionally ignored by git.
 
@@ -375,13 +375,13 @@ change your sync client.
 ## Logging and Privacy
 
 The rotating log is at
-`%APPDATA%\FileOrganizerStealth\stealth_organizer.log`. It rotates at 2 MB and
+`%APPDATA%\FileOrganizer\stealth_organizer.log`. It rotates at 2 MB and
 keeps three backups. It records lifecycle events, moved-file source and
 destination paths, skipped-file reasons (usually at debug level), and errors.
 Because full paths are recorded, review the log before sharing it.
 
 Move history is stored separately at
-`%APPDATA%\FileOrganizerStealth\history.db` so undo works without the dashboard.
+`%APPDATA%\FileOrganizer\history.db` so undo works without the dashboard.
 Uninstalling the app does not delete either file.
 
 Open the log from the tray menu (**Open Logs**) or from Settings.
