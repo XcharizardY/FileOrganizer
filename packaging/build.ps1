@@ -19,7 +19,10 @@ function Invoke-NativeCommand {
     $previous = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        & $Command 2>&1 | Out-Host
+        # Stringify error records produced from native stderr, otherwise
+        # PowerShell prints them as red NativeCommandError blocks even when
+        # the command succeeds and exits with 0.
+        & $Command 2>&1 | ForEach-Object { "$_" } | Out-Host
     }
     finally {
         $ErrorActionPreference = $previous
