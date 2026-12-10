@@ -5,21 +5,20 @@ from __future__ import annotations
 import os
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from .ai_sorter import SortingAborted, sort_folder
+from .config_store import AppConfig
+from .dashboard_bridge import DashboardBridge
 from .destination_safety import filter_routing_map, filter_watch_folders
+from .history import MoveHistory
 from .logger_setup import get_logger
 from .retry_tracker import RetryTracker
 from .settle_tracker import SettleTracker
 
 logger = get_logger()
-
-try:
-    from .dashboard_bridge import DashboardBridge
-except ImportError:  # pragma: no cover - packaging fallback
-    DashboardBridge = None  # type: ignore[assignment,misc]
 
 POLL_INTERVAL_SECONDS = 5
 DASHBOARD_RETRY_SECONDS = 30.0
@@ -28,10 +27,12 @@ DASHBOARD_RETRY_SECONDS = 30.0
 class BackgroundWatcher:
     def __init__(
         self,
-        config,
-        history=None,
-        on_files_organized=None,
-        on_status=None,
+        config: AppConfig,
+        history: MoveHistory | None = None,
+        on_files_organized: Callable[[list[dict[str, Any]]], None] | None = None,
+        on_status: (
+            Callable[[int, int, str, str], None] | None
+        ) = None,
     ) -> None:
         self.config = config
         self.history = history
@@ -67,8 +68,11 @@ class BackgroundWatcher:
         self.bridge: Any = None
         self._bridge_retry_at = 0.0
         self.folder_errors: dict[str, str] = {}
+        self._folder_error_log: dict[str, str] = {}
         self.history_failed = False
         self.history_error = ""
+        self.engine_failed = False
+        self.engine_error = ""
 
     def _fail_history(self, message: str) -> None:
         self.history_failed = True
@@ -76,7 +80,7 @@ class BackgroundWatcher:
 
     def _ensure_bridge(self) -> None:
         path = self.config.dashboard_db_path
-        if not path or DashboardBridge is None:
+        if not path:
             return
         if self.bridge is not None:
             if os.path.isfile(path):
@@ -130,6 +134,27 @@ class BackgroundWatcher:
             raise SortingAborted(message)
         file_data["history_id"] = record_id
 
+    def _handle_backup_planned(
+        self,
+        file_data: dict[str, Any],
+        backup_path: Path,
+    ) -> None:
+        """Persist overwrite backup details before replacing the destination."""
+        if self.history is None:
+            return
+        record_id = file_data.get("history_id")
+        if record_id is None or not self.history.record_backup(
+            int(record_id), str(backup_path), file_data["dest_path"]
+        ):
+            message = (
+                "The overwrite backup could not be recorded, so the existing "
+                "destination was left in place and sorting was paused."
+            )
+            if self.history.last_error:
+                message += f" {self.history.last_error}"
+            self._fail_history(message)
+            raise SortingAborted(message)
+
     def _handle_move_failed(
         self,
         file_data: dict[str, Any],
@@ -179,22 +204,86 @@ class BackgroundWatcher:
 
         # Only matched documents are logged to the dashboard; unrelated
         # personal files never leak into the shared project database.
-        if self.bridge and file_data.get("project_id") is not None:
-            dashboard_row_id = self.bridge.log_document(
-                project_id=file_data["project_id"],
-                client_id=file_data["client_id"],
-                file_name=file_data["filename"],
-                dest_path=file_data["dest_path"],
-                category=file_data["doc_category"],
-                file_type=file_data["file_type"],
+        if file_data.get("project_id") is not None:
+            if record_id is not None and self.history is not None:
+                self.history.queue_dashboard_log(
+                    int(record_id),
+                    int(file_data["project_id"]),
+                    file_data.get("client_id"),
+                    file_data["filename"],
+                    file_data["dest_path"],
+                    file_data["doc_category"],
+                    file_data.get("file_type"),
+                )
+            self._flush_dashboard_retries()
+
+    def _flush_dashboard_retries(self) -> None:
+        if self.bridge is None or self.history is None:
+            return
+        for item in self.history.pending_dashboard_logs():
+            history_id = int(item["history_id"])
+            status = item.get("move_status")
+            if status in ("UNDONE", None):
+                # The file was restored (or the move disappeared) while the
+                # insert was queued. Logging the old destination now would
+                # point the dashboard at a file that is no longer there.
+                self.history.discard_dashboard_log(history_id)
+                continue
+
+            row_id = self.bridge.log_document(
+                project_id=int(item["project_id"]),
+                client_id=(
+                    int(item["client_id"])
+                    if item["client_id"] is not None
+                    else None
+                ),
+                file_name=str(item["file_name"]),
+                dest_path=str(item["dest_path"]),
+                category=str(item["category"]),
+                file_type=(
+                    str(item["file_type"])
+                    if item["file_type"] is not None
+                    else None
+                ),
             )
-            if dashboard_row_id is None:
-                # The database may have gone away. Stop using this handle and
-                # let _ensure_bridge reconnect on a later scan.
+            if row_id is None:
+                permanent = bool(
+                    getattr(self.bridge, "last_error_permanent", False)
+                )
+                error = getattr(self.bridge, "last_error", "") or "unknown error"
+                self.history.fail_dashboard_log(
+                    history_id, str(error), permanent=permanent
+                )
+                if permanent:
+                    # This row can never be inserted. Continue with the rest
+                    # of the queue instead of blocking it forever.
+                    continue
+                # The dashboard may be locked or offline; stop this pass and
+                # reconnect on the next scan.
                 self.bridge = None
-                self._bridge_retry_at = time.monotonic() + DASHBOARD_RETRY_SECONDS
-            elif self.history is not None and record_id is not None:
-                self.history.set_dashboard_row(int(record_id), dashboard_row_id)
+                self._bridge_retry_at = (
+                    time.monotonic() + DASHBOARD_RETRY_SECONDS
+                )
+                return
+
+            completed = self.history.complete_dashboard_log(history_id, row_id)
+            if completed:
+                continue
+            # The move was undone while the insert was in flight. Point the
+            # new dashboard row at the restored source instead of leaving the
+            # stale destination path behind.
+            record = self.history.get(history_id)
+            if record is not None and record.get("status") == "UNDONE":
+                try:
+                    self.bridge.mark_restored(
+                        str(record.get("dest_path", "")),
+                        str(record.get("source_path", "")),
+                        row_id=row_id,
+                    )
+                except Exception as error:  # noqa: BLE001
+                    logger.warning(
+                        "Could not mark a dashboard row restored: %s", error
+                    )
 
     def _handle_error(self, file_path: Path, error: BaseException) -> None:
         from .safe_move import PermanentMoveError
@@ -226,8 +315,20 @@ class BackgroundWatcher:
                 f"Still waiting on '{name}' (attempt {attempts}): {error}"
             )
 
+    def _clear_folder_error(self, folder: Path) -> None:
+        key = str(folder)
+        self.folder_errors.pop(key, None)
+        self._folder_error_log.pop(key, None)
+
     def _record_folder_error(self, folder: Path, error: OSError) -> None:
-        self.folder_errors[str(folder)] = str(error)
+        key = str(folder)
+        message = str(error)
+        self.folder_errors[key] = message
+        if self._folder_error_log.get(key) == message:
+            logger.debug("Watch folder still unavailable '%s': %s", key, message)
+        else:
+            logger.warning("Watch folder unavailable '%s': %s", key, message)
+            self._folder_error_log[key] = message
 
     @property
     def missing_watch_folders(self) -> list[str]:
@@ -239,15 +340,25 @@ class BackgroundWatcher:
 
     def _unavailable_folders(self) -> list[str]:
         missing = set(self.missing_watch_folders)
-        problems = [f"{folder} (unavailable)" for folder in sorted(missing)]
-        for folder, error in sorted(self.folder_errors.items()):
-            if folder not in missing:
-                problems.append(f"{folder}: {error}")
+        missing_keys = {os.path.normcase(os.path.abspath(path)) for path in missing}
+        problems = [
+            f"{folder} (unavailable)"
+            for folder in sorted(missing)
+        ]
+        problems.extend(
+            f"{folder}: {error}"
+            for folder, error in sorted(self.folder_errors.items())
+            if os.path.normcase(os.path.abspath(folder)) not in missing_keys
+        )
         return problems
 
     def _report_status(self) -> None:
         if self.on_status:
-            error = self.history_error or self.retry_tracker.last_error()
+            error = (
+                self.history_error
+                or self.engine_error
+                or self.retry_tracker.last_error()
+            )
             try:
                 self.on_status(
                     self.retry_tracker.waiting_count(),
@@ -262,19 +373,23 @@ class BackgroundWatcher:
         """Scan every watched folder once. Also used by Scan Now and tests."""
         moved_files: list[dict[str, Any]] = []
 
-        if self.history_failed:
+        if self.history_failed or self.engine_failed:
             self._report_status()
             return moved_files
 
         self._ensure_bridge()
+        self._flush_dashboard_retries()
 
         for folder in self.watch_folders:
             if self._stop_event.is_set():
                 break
             if not folder or not Path(folder).is_dir():
+                # Keep one entry for this folder: it is already listed as
+                # missing, and a stale scan error would otherwise count it a
+                # second time in the tray.
+                self._clear_folder_error(Path(folder))
                 continue
 
-            self.folder_errors.pop(folder, None)
             try:
                 sort_folder(
                     folder,
@@ -294,23 +409,26 @@ class BackgroundWatcher:
                     should_attempt=self._should_attempt,
                     is_stable=self.settle_tracker.is_stable,
                     on_before_move=self._handle_before_move,
+                    on_backup_planned=self._handle_backup_planned,
                     on_move_failed=self._handle_move_failed,
                     on_moved=lambda file_data: self._handle_moved(
                         file_data, moved_files
                     ),
                     on_error=self._handle_error,
                     on_folder_error=self._record_folder_error,
+                    on_folder_scanned=self._clear_folder_error,
                     should_stop=self._stop_event.is_set,
                 )
             except SortingAborted as error:
                 if not self.history_failed:
                     self._fail_history(str(error))
                 break
-            except Exception as e:  # noqa: BLE001
-                logger.error(f"Engine crash in '{folder}': {e}")
-                self._fail_history(f"Sorting paused after an engine error: {e}")
+            except Exception as e:
+                logger.exception(f"Sorter engine failed for '{folder}'")
+                self.engine_failed = True
+                self.engine_error = f"Sorting paused after an engine error: {e}"
 
-            if self.history_failed or self._stop_event.is_set():
+            if self.history_failed or self.engine_failed or self._stop_event.is_set():
                 break
 
         if not self._stop_event.is_set():
@@ -330,6 +448,8 @@ class BackgroundWatcher:
         """Clear backoff cooldowns so the next scan retries immediately."""
         self.history_failed = False
         self.history_error = ""
+        self.engine_failed = False
+        self.engine_error = ""
         self.retry_tracker.reset_cooldowns()
         self._bridge_retry_at = 0.0
         self.wake()
@@ -339,9 +459,14 @@ class BackgroundWatcher:
             f"Watcher started - watching {len(self.watch_folders)} "
             f"folder(s): {self.watch_folders}"
         )
+        if self.history is not None:
+            try:
+                self.history.cleanup_orphan_backups()
+            except Exception as error:  # noqa: BLE001
+                logger.warning("Could not clean orphaned backups: %s", error)
 
         while not self._stop_event.is_set():
-            if not self.history_failed:
+            if not self.history_failed and not self.engine_failed:
                 self.scan_once()
             else:
                 self._report_status()

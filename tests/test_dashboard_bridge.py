@@ -1,6 +1,7 @@
 import sqlite3
 
 from fileorganizer.dashboard_bridge import DashboardBridge
+from fileorganizer.history import MoveHistory
 
 
 def _create_dashboard_db(path):
@@ -35,6 +36,45 @@ def _table_exists(path, name):
         ).fetchone() is not None
     finally:
         conn.close()
+
+
+def test_dashboard_log_failure_is_durably_queued_and_retried(tmp_path):
+    db_path = tmp_path / "freelance.db"
+    _create_dashboard_db(db_path)
+    history = MoveHistory(str(tmp_path / "history.db"))
+    record_id = history.record_move(
+        "C:/Downloads/invoice.pdf",
+        "C:/Docs/invoice.pdf",
+        "Documents",
+        ".pdf",
+    )
+    assert record_id is not None
+    assert history.queue_dashboard_log(
+        record_id,
+        1,
+        1,
+        "Acme invoice.pdf",
+        "C:/Docs/Acme invoice.pdf",
+        "INVOICE",
+        ".pdf",
+    )
+    assert len(history.pending_dashboard_logs()) == 1
+
+    dashboard = DashboardBridge(str(db_path))
+    row_id = dashboard.log_document(
+        project_id=1,
+        client_id=1,
+        file_name="Acme invoice.pdf",
+        dest_path="C:/Docs/Acme invoice.pdf",
+        category="INVOICE",
+        file_type=".pdf",
+    )
+    assert row_id is not None
+    assert history.complete_dashboard_log(record_id, row_id)
+
+    assert history.pending_dashboard_logs() == []
+    assert history.get(record_id)["dashboard_pending"] == 0
+    assert history.get(record_id)["dashboard_row_id"] == row_id
 
 
 def test_ensure_schema_and_get_active_projects(tmp_path):
@@ -189,3 +229,52 @@ def test_mark_restored_uses_the_history_row_id_not_just_the_path(tmp_path):
     assert rows[0] == (first_row, "C:/Downloads/first.pdf", "RESTORED")
     assert rows[1][1] == "C:/Docs/shared.pdf"
     assert rows[1][2] == "NEW"
+
+
+def test_mark_restored_does_not_fall_back_when_the_row_id_is_missing(tmp_path):
+    db_path = tmp_path / "freelance.db"
+    _create_dashboard_db(db_path)
+    bridge = DashboardBridge(str(db_path))
+    bridge.log_document(
+        project_id=1,
+        client_id=1,
+        file_name="first.pdf",
+        dest_path="C:/Docs/shared.pdf",
+        category="GENERAL",
+        file_type=".pdf",
+    )
+
+    restored = bridge.mark_restored(
+        "C:/Docs/shared.pdf",
+        "C:/Downloads/first.pdf",
+        row_id=9999,
+    )
+
+    assert restored is False
+    conn = sqlite3.connect(db_path)
+    try:
+        row = conn.execute(
+            "SELECT file_path, status FROM project_documents"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row == ("C:/Docs/shared.pdf", "NEW")
+
+
+def test_log_document_marks_constraint_failures_as_permanent(tmp_path):
+    db_path = tmp_path / "freelance.db"
+    _create_dashboard_db(db_path)
+    bridge = DashboardBridge(str(db_path))
+
+    row_id = bridge.log_document(
+        project_id=9999,
+        client_id=1,
+        file_name="orphan.pdf",
+        dest_path="C:/Docs/orphan.pdf",
+        category="GENERAL",
+        file_type=".pdf",
+    )
+
+    assert row_id is None
+    assert bridge.last_error_permanent is True
+    assert bridge.last_error

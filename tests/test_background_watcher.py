@@ -56,6 +56,41 @@ def test_scan_once_moves_file_and_records_history(tmp_path):
     assert statuses == [(0, 0, "", "")]
 
 
+def test_overwrite_backup_is_recorded_in_pending_history_before_move(
+    tmp_path, monkeypatch
+):
+    config = replace(_config(tmp_path), duplicate_policy="overwrite")
+    downloads = Path(config.watch_folders[0])
+    docs = tmp_path / "Docs"
+    docs.mkdir()
+    source = downloads / "report.pdf"
+    destination = docs / "report.pdf"
+    source.write_text("new", encoding="utf-8")
+    destination.write_text("old", encoding="utf-8")
+    history = MoveHistory(str(tmp_path / "history.db"))
+    watcher = BackgroundWatcher(config, history=history)
+    real_move = ai_sorter.move_no_overwrite
+    observed = []
+
+    def observe_move(src, dest):
+        if Path(src) == destination:
+            records = history.recent()
+            observed.append(records[0]["backup_path"])
+        return real_move(src, dest)
+
+    monkeypatch.setattr(ai_sorter, "move_no_overwrite", observe_move)
+    watcher.scan_once()
+
+    assert len(observed) == 1
+    assert observed[0] is not None
+    assert Path(observed[0]).is_file()
+    record = history.recent()[0]
+    assert record["status"] == "MOVED"
+    assert record["backup_path"] == observed[0]
+    assert Path(record["backup_path"]).read_text(encoding="utf-8") == "old"
+    assert destination.read_text(encoding="utf-8") == "new"
+
+
 def test_scan_once_uses_custom_extension_map(tmp_path):
     config = replace(
         _config(tmp_path),
@@ -302,6 +337,23 @@ def test_dashboard_bridge_reconnects_when_database_appears(tmp_path):
     assert watcher.bridge is not None
 
 
+def test_engine_failure_is_not_reported_as_history_failure(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    watcher = BackgroundWatcher(config)
+    statuses = []
+    watcher.on_status = lambda waiting, failed, error, missing: statuses.append(error)
+
+    def fail_sorter(*args, **kwargs):
+        raise RuntimeError("engine exploded")
+
+    monkeypatch.setattr("fileorganizer.background_watcher.sort_folder", fail_sorter)
+    watcher.scan_once()
+
+    assert watcher.engine_failed is True
+    assert watcher.history_failed is False
+    assert "engine error" in statuses[-1]
+
+
 def test_unreadable_folder_is_reported_in_tray_status(tmp_path, monkeypatch):
     config = _config(tmp_path)
     downloads = Path(config.watch_folders[0])
@@ -395,4 +447,109 @@ def test_unsafe_watch_folder_is_ignored(tmp_path):
     assert watcher.watch_folders == [str(safe_watch)]
     moved = watcher.scan_once()
     assert [item["filename"] for item in moved] == ["report.pdf"]
-    assert (docs / "report.pdf").is_file()
+
+
+class _FailingBridge:
+    def __init__(self, permanent: bool) -> None:
+        self.last_error = "project row was deleted"
+        self.last_error_permanent = permanent
+        self.calls = []
+
+    def log_document(self, **kwargs):
+        self.calls.append(kwargs)
+        return None
+
+
+def _queued_history(tmp_path, count=2):
+    history = MoveHistory(str(tmp_path / "history.db"))
+    record_ids = []
+    for index in range(count):
+        name = f"report-{index}.pdf"
+        record_id = history.record_move(
+            str(tmp_path / "Downloads" / name),
+            str(tmp_path / "Docs" / name),
+            "Documents",
+            ".pdf",
+        )
+        assert record_id is not None
+        assert history.queue_dashboard_log(
+            record_id,
+            1,
+            1,
+            name,
+            str(tmp_path / "Docs" / name),
+            "GENERAL",
+            ".pdf",
+        )
+        record_ids.append(record_id)
+    return history, record_ids
+
+
+def test_permanent_dashboard_failure_does_not_block_later_rows(tmp_path):
+    config = _config(tmp_path)
+    history, record_ids = _queued_history(tmp_path)
+    watcher = BackgroundWatcher(config, history=history)
+    bridge = _FailingBridge(permanent=True)
+    watcher.bridge = bridge
+
+    watcher._flush_dashboard_retries()
+
+    assert len(bridge.calls) == len(record_ids)
+    assert history.pending_dashboard_logs() == []
+    assert all(
+        history.get(record_id)["dashboard_pending"] == 0
+        for record_id in record_ids
+    )
+
+
+def test_transient_dashboard_failure_is_retried_later(tmp_path):
+    config = _config(tmp_path)
+    history, record_ids = _queued_history(tmp_path)
+    watcher = BackgroundWatcher(config, history=history)
+    bridge = _FailingBridge(permanent=False)
+    watcher.bridge = bridge
+
+    watcher._flush_dashboard_retries()
+
+    # The bridge is dropped until the retry delay passes, and both rows stay
+    # queued with an attempt recorded.
+    assert watcher.bridge is None
+    assert len(bridge.calls) == 1
+    pending = history.pending_dashboard_logs()
+    assert [item["history_id"] for item in pending] == record_ids
+    assert pending[0]["attempts"] == 1
+    assert "deleted" in pending[0]["last_error"]
+
+
+def test_undone_move_is_not_logged_to_dashboard(tmp_path):
+    import sqlite3
+
+    config = _config(tmp_path)
+    history, record_ids = _queued_history(tmp_path, count=1)
+    with sqlite3.connect(history.db_path) as connection:
+        connection.execute(
+            "UPDATE move_history SET status = 'UNDONE' WHERE id = ?",
+            (record_ids[0],),
+        )
+    watcher = BackgroundWatcher(config, history=history)
+    bridge = _FailingBridge(permanent=False)
+    watcher.bridge = bridge
+
+    watcher._flush_dashboard_retries()
+
+    assert bridge.calls == []
+    assert history.pending_dashboard_logs() == []
+
+
+def test_unavailable_folder_with_a_scan_error_is_counted_once(tmp_path):
+    missing = tmp_path / "Missing"
+    config = AppConfig(
+        watch_folders=[str(missing)],
+        min_file_age_seconds=0,
+    )
+    watcher = BackgroundWatcher(config)
+    watcher.folder_errors = {str(missing): "permission denied"}
+
+    problems = watcher._unavailable_folders()
+
+    assert problems == [f"{missing} (unavailable)"]

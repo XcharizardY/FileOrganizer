@@ -9,6 +9,7 @@ import os
 import sys
 import tempfile
 import threading
+from types import TracebackType
 
 from PyQt6.QtCore import QLockFile
 from PyQt6.QtWidgets import QApplication, QMessageBox
@@ -64,7 +65,11 @@ def install_exception_hooks() -> None:
         except OSError as e:
             logger.warning(f"Could not enable faulthandler log stream: {e}")
 
-    def handle_exception(exc_type, exc_value, traceback):
+    def handle_exception(
+        exc_type: type[BaseException],
+        exc_value: BaseException,
+        traceback: TracebackType | None,
+    ) -> None:
         if issubclass(exc_type, KeyboardInterrupt):
             sys.__excepthook__(exc_type, exc_value, traceback)
             return
@@ -73,7 +78,9 @@ def install_exception_hooks() -> None:
             exc_info=(exc_type, exc_value, traceback),
         )
 
-    def handle_thread_exception(args):
+    def handle_thread_exception(args: threading.ExceptHookArgs) -> None:
+        if args.exc_type is None or args.exc_value is None:
+            return
         logger.critical(
             "Unhandled exception in thread %s",
             args.thread.name if args.thread else "<unknown>",
@@ -134,15 +141,6 @@ def release_instance_mutex() -> None:
 
 
 def main() -> int:
-    install_exception_hooks()
-    try:
-        migrated = migrate_legacy_data(PROJECT_ROOT)
-    except OSError as e:
-        logger.warning(f"Could not migrate legacy project data: {e}")
-    else:
-        if migrated:
-            logger.info(f"Migrated legacy files to AppData: {', '.join(migrated)}")
-
     app = QApplication(sys.argv)
     app.setApplicationName("FileOrganizerStealth")
     app.setApplicationDisplayName("FileOrganizerStealth")
@@ -166,6 +164,15 @@ def main() -> int:
         )
         release_instance_mutex()
         return 1
+
+    install_exception_hooks()
+    try:
+        migrated = migrate_legacy_data(PROJECT_ROOT)
+    except OSError as e:
+        logger.warning(f"Could not migrate legacy project data: {e}")
+    else:
+        if migrated:
+            logger.info(f"Migrated legacy files to AppData: {', '.join(migrated)}")
 
     try:
         StealthOrganizer(app)

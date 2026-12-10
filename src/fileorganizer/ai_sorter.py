@@ -1,15 +1,19 @@
 import datetime
 import fnmatch
+import hashlib
 import os
 import re
 import stat
+import threading
 import time
 import unicodedata
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping
+from functools import partial
 from pathlib import Path
 from typing import Any
 
-from .app_paths import app_data_dir, project_root
+from .app_paths import app_data_dir, backups_dir, local_app_data_dir, project_root
 from .file_types import CATEGORY_SET, normalize_extension
 from .logger_setup import get_logger
 from .safe_move import PermanentMoveError, move_no_overwrite
@@ -21,6 +25,36 @@ logger = get_logger()
 # a file was deliberately future-dated; do not organize it until the clock
 # catches up, otherwise it skips the settle check and lands in a future year.
 FUTURE_MTIME_TOLERANCE_SECONDS = 2.0
+
+# The watcher rescans every five seconds. Logging every skipped file on every
+# scan filled the 2 MB log within hours on a normal Downloads folder, so each
+# distinct (path, reason) pair is logged once and then only at DEBUG level.
+SKIP_LOG_LIMIT = 4096
+_skip_log_seen: OrderedDict[tuple[str, str], None] = OrderedDict()
+_skip_log_lock = threading.Lock()
+
+
+def reset_skip_log_cache() -> None:
+    """Forget previously logged skips (used by tests)."""
+    with _skip_log_lock:
+        _skip_log_seen.clear()
+
+
+def _log_skip(file_path: Path, reason: str, *, warning: bool = False) -> None:
+    key = (os.path.normcase(os.path.abspath(str(file_path))), reason)
+    with _skip_log_lock:
+        seen = key in _skip_log_seen
+        if seen:
+            _skip_log_seen.move_to_end(key)
+        else:
+            _skip_log_seen[key] = None
+            while len(_skip_log_seen) > SKIP_LOG_LIMIT:
+                _skip_log_seen.popitem(last=False)
+    if seen:
+        logger.debug("Skipping '%s': %s", file_path.name, reason)
+    else:
+        log = logger.warning if warning else logger.info
+        log("Skipping '%s': %s", file_path.name, reason)
 
 
 class SortingAborted(RuntimeError):
@@ -291,9 +325,12 @@ def _is_protected(file_path: Path) -> bool:
     history and log files owned by this app are untouchable.
     """
     candidate = _normalized(file_path)
-    data_dir = _normalized(app_data_dir())
-    if candidate == data_dir or candidate.startswith(data_dir + os.sep):
-        return True
+    for data_dir in (app_data_dir(), local_app_data_dir()):
+        normalized_dir = _normalized(data_dir)
+        if candidate == normalized_dir or candidate.startswith(
+            normalized_dir + os.sep
+        ):
+            return True
 
     legacy_root = _normalized(project_root())
     for name in ("config.json", "history.db", "stealth_organizer.log"):
@@ -328,12 +365,10 @@ def _is_hidden_or_system(
 
 
 def _has_partial_sibling(file_path: Path) -> bool:
-    for suffix in PARTIAL_SUFFIXES:
-        if Path(f"{file_path}{suffix}").exists() or file_path.with_name(
-            f"{file_path.name}{suffix}"
-        ).exists():
-            return True
-    return False
+    return any(
+        file_path.with_name(f"{file_path.name}{suffix}").exists()
+        for suffix in PARTIAL_SUFFIXES
+    )
 
 
 def _choose_destination(
@@ -376,6 +411,7 @@ def _move_file(
     destination: Path,
     overwrite: bool,
     compound_suffixes: Iterable[str] | None = None,
+    on_backup_planned: Callable[[Path], None] | None = None,
 ) -> Path | None:
     """Move and return the backup path when an old destination was replaced."""
     if not overwrite:
@@ -386,13 +422,20 @@ def _move_file(
     if destination.exists():
         if destination.is_dir():
             raise IsADirectoryError(f"Destination is a directory: {destination}")
+        backup_key = hashlib.sha256(
+            os.path.normcase(os.path.abspath(str(destination))).encode("utf-8")
+        ).hexdigest()
+        backup_dir = backups_dir() / backup_key
+        backup_dir.mkdir(parents=True, exist_ok=True)
         for _attempt in range(5):
             candidate = get_unique_path(
-                destination.parent,
+                backup_dir,
                 destination,
                 compound_suffixes=compound_suffixes,
             )
             try:
+                if on_backup_planned is not None:
+                    on_backup_planned(candidate)
                 move_no_overwrite(destination, candidate)
                 backup = candidate
                 break
@@ -426,10 +469,12 @@ def sort_folder(
     should_attempt: Callable[[str], bool] | None = None,
     is_stable: Callable[[Path, os.stat_result], bool] | None = None,
     on_before_move: Callable[[dict[str, Any]], None] | None = None,
+    on_backup_planned: Callable[[dict[str, Any], Path], None] | None = None,
     on_move_failed: Callable[[dict[str, Any], BaseException], None] | None = None,
     on_moved: Callable[[dict[str, Any]], None] | None = None,
     on_error: Callable[[Path, BaseException], None] | None = None,
     on_folder_error: Callable[[Path, OSError], None] | None = None,
+    on_folder_scanned: Callable[[Path], None] | None = None,
     should_stop: Callable[[], bool] | None = None,
     dry_run: bool = False,
 ) -> list[dict[str, Any]]:
@@ -458,7 +503,7 @@ def sort_folder(
     try:
         entries = list(os.scandir(folder))
     except OSError as e:
-        logger.error(f"Could not scan '{folder}': {e}")
+        logger.debug("Folder scan deferred for '%s': %s", folder, e)
         if on_folder_error is not None:
             try:
                 on_folder_error(folder, e)
@@ -468,6 +513,9 @@ def sort_folder(
                     f"{callback_error}"
                 )
         return actions
+
+    if on_folder_scanned is not None:
+        on_folder_scanned(folder)
 
     for entry in entries:
         if stopped():
@@ -488,30 +536,34 @@ def sort_folder(
 
             ext = _extension_for(file.name, category_map)
             last_suffix = file.suffix.lower()
-            if last_suffix in IGNORED_EXTENSIONS or not ext:
+            if last_suffix in IGNORED_EXTENSIONS:
+                _log_skip(file, "incomplete or temporary file type")
+                continue
+            if not ext:
+                _log_skip(file, "no matching file type")
                 continue
 
             if _has_partial_sibling(file):
-                logger.debug(
-                    f"Skipping '{file.name}' - a partial download sibling exists"
-                )
+                _log_skip(file, "a partial download sibling exists")
                 continue
 
             if ignore_patterns and _matches_ignore_pattern(file.name, ignore_patterns):
-                logger.debug(f"Skipping '{file.name}' - matches an ignore pattern")
+                _log_skip(file, "matches an ignore pattern")
                 continue
 
             stat_result = entry.stat(follow_symlinks=False)
 
             if stat_result.st_mtime > time.time() + FUTURE_MTIME_TOLERANCE_SECONDS:
-                logger.debug(
-                    f"Waiting for future-dated '{file.name}' "
-                    f"(mtime {datetime.datetime.fromtimestamp(stat_result.st_mtime)!s})"
+                _log_skip(
+                    file,
+                    "future-dated file (mtime "
+                    f"{datetime.datetime.fromtimestamp(stat_result.st_mtime)!s})",
+                    warning=True,
                 )
                 continue
 
             if ignore_hidden and _is_hidden_or_system(file, stat_result):
-                logger.debug(f"Skipping '{file.name}' - hidden or system file")
+                _log_skip(file, "hidden or system file")
                 continue
 
             if is_stable is not None:
@@ -564,7 +616,7 @@ def sort_folder(
                 compound_suffixes=compound_suffixes,
             )
             if skip_reason or destination is None:
-                logger.debug(f"Skipping '{file.name}': {skip_reason}")
+                _log_skip(file, skip_reason or "no destination available")
                 continue
 
             action: dict[str, Any] = {
@@ -596,6 +648,11 @@ def sort_folder(
                                 destination,
                                 overwrite,
                                 compound_suffixes=compound_suffixes,
+                                on_backup_planned=(
+                                    partial(on_backup_planned, action)
+                                    if on_backup_planned is not None
+                                    else None
+                                ),
                             )
                             break
                         except FileExistsError:

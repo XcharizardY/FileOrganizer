@@ -36,7 +36,9 @@ class SettleTracker:
     def key(path: str | os.PathLike) -> str:
         return os.path.normcase(os.path.abspath(os.fspath(path)))
 
-    def is_stable(self, path: str | os.PathLike, stat_result) -> bool:
+    def is_stable(
+        self, path: str | os.PathLike, stat_result: os.stat_result
+    ) -> bool:
         now = self._clock()
         # A future timestamp would otherwise bypass every age check and place
         # the file in a future chronological folder.

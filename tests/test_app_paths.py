@@ -20,6 +20,30 @@ def test_app_data_dir_falls_back_to_localappdata(tmp_path, monkeypatch):
     assert app_paths.app_data_dir() == tmp_path / "Local" / "FileOrganizerStealth"
 
 
+def test_backups_dir_uses_local_appdata(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))
+
+    expected = tmp_path / "Local" / "FileOrganizerStealth" / "backups"
+    assert app_paths.backups_dir() == expected
+    assert (
+        app_paths.legacy_backups_dir()
+        == tmp_path / "Roaming" / "FileOrganizerStealth" / "backups"
+    )
+
+
+def test_backups_dir_falls_back_to_appdata_without_localappdata(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+
+    assert (
+        app_paths.backups_dir()
+        == tmp_path / "Roaming" / "FileOrganizerStealth" / "backups"
+    )
+
+
 def test_ensure_app_data_dir_creates_folder(tmp_path, monkeypatch):
     monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
 

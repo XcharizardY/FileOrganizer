@@ -13,6 +13,14 @@ from fileorganizer.history import MoveHistory
 from fileorganizer.history_dialog import HistoryDialog
 
 
+def _finish_validation(dialog, app):
+    worker = dialog._validation_worker
+    if worker is not None:
+        assert worker.wait(5000)
+        app.processEvents()
+
+
+
 def test_settings_window_builds(app):
     config = AppConfig(
         watch_folders=["C:/Downloads"],
@@ -51,6 +59,7 @@ def test_settings_window_captures_file_handling_options(app, monkeypatch):
             ".psd = Images\njson: Documents"
         )
         dialog.save_and_close()
+        _finish_validation(dialog, app)
 
         assert dialog.config.duplicate_policy == "skip"
         assert dialog.config.min_file_age_seconds == 45
@@ -61,6 +70,30 @@ def test_settings_window_captures_file_handling_options(app, monkeypatch):
             ".json": "Documents",
         }
     finally:
+        dialog.close()
+
+
+def test_settings_folder_validation_runs_in_worker_thread(app, monkeypatch):
+    monkeypatch.setattr(ui.startup_manager, "is_available", lambda: False)
+    dialog = ui.SettingsWindow(AppConfig())
+    started = []
+    original_run = ui.ValidationWorker.run
+
+    def slow_validation(worker):
+        started.append(True)
+        original_run(worker)
+
+    monkeypatch.setattr(ui.ValidationWorker, "run", slow_validation)
+    try:
+        dialog.save_and_close()
+        assert dialog._validation_worker is not None
+        assert dialog._validation_worker.isRunning() or started
+        assert dialog.btn_save.text() == "Checking folders..."
+        _finish_validation(dialog, app)
+    finally:
+        if dialog._validation_worker is not None:
+            dialog._validation_worker.wait(5000)
+            app.processEvents()
         dialog.close()
 
 
@@ -77,10 +110,50 @@ def test_settings_rejects_invalid_extension_category(app, monkeypatch):
         dialog.txt_extension_map.setPlainText(".psd = NotACategory")
 
         dialog.save_and_close()
+        _finish_validation(dialog, app)
 
         assert warnings
         assert "not a category" in warnings[0]
         assert dialog.result() == 0
+    finally:
+        dialog.close()
+
+
+def test_validation_worker_reports_an_unexpected_exception(app, monkeypatch):
+    results = []
+    worker = ui.ValidationWorker({"Documents": "C:/Docs"}, ["C:/Downloads"])
+    worker.completed.connect(results.append)
+
+    def explode(_path):
+        raise RuntimeError("validation exploded")
+
+    monkeypatch.setattr(ui, "validate_destination", explode)
+    worker.run()
+
+    assert results
+    destination_errors, watch_errors = results[0]
+    assert watch_errors == []
+    assert "validation exploded" in destination_errors[0]
+
+
+def test_settings_save_recovers_when_validation_emits_no_result(app, monkeypatch):
+    monkeypatch.setattr(ui.startup_manager, "is_available", lambda: False)
+    dialog = ui.SettingsWindow(AppConfig())
+    warnings = []
+    monkeypatch.setattr(
+        ui.QMessageBox,
+        "warning",
+        lambda *args, **kwargs: warnings.append(args[2] if len(args) > 2 else ""),
+    )
+    monkeypatch.setattr(ui.ValidationWorker, "run", lambda self: None)
+    try:
+        dialog.save_and_close()
+        _finish_validation(dialog, app)
+
+        assert warnings
+        assert "did not finish" in warnings[0]
+        assert dialog.btn_save.isEnabled()
+        assert dialog.btn_save.text() == "Save & Apply"
     finally:
         dialog.close()
 
@@ -200,6 +273,7 @@ def test_settings_rejects_unsafe_destination(app, monkeypatch):
         dialog.path_inputs["Documents"].setText(str(Path.cwd().anchor))
 
         dialog.save_and_close()
+        _finish_validation(dialog, app)
 
         assert warnings
         assert "drive root" in warnings[0]
@@ -489,6 +563,7 @@ def test_undo_prompt_checks_status_not_message_text(app, tmp_path, monkeypatch):
     history = MoveHistory(str(tmp_path / "history.db"))
     dialog = HistoryDialog(history)
     questions = []
+    informations = []
     monkeypatch.setattr(
         history_dialog.QMessageBox,
         "question",
@@ -496,7 +571,11 @@ def test_undo_prompt_checks_status_not_message_text(app, tmp_path, monkeypatch):
         or history_dialog.QMessageBox.StandardButton.No,
     )
     monkeypatch.setattr(
-        history_dialog.QMessageBox, "information", lambda *args, **kwargs: None
+        history_dialog.QMessageBox,
+        "information",
+        lambda *args, **kwargs: informations.append(
+            args[2] if len(args) > 2 else ""
+        ),
     )
     try:
         # A message mentioning "changed" must not open the force-restore
@@ -510,6 +589,14 @@ def test_undo_prompt_checks_status_not_message_text(app, tmp_path, monkeypatch):
             [(1, UndoResult(False, "destination changed", "CHANGED"))]
         )
         assert len(questions) == 1
+
+        # A modified overwrite backup cannot be restored with force. It must
+        # show the specific backup message instead of the destination prompt.
+        dialog._undo_completed(
+            [(1, UndoResult(False, "backup changed", "BACKUP_CHANGED"))]
+        )
+        assert len(questions) == 1
+        assert any("backup changed" in message for message in informations)
         assert dialog._pending_force_id is None
     finally:
         dialog.close()
@@ -525,7 +612,16 @@ def test_changed_prompt_survives_a_finished_signal_during_the_question(
     dialog = HistoryDialog(history)
     # The worker is already done, but its queued finished signal has not been
     # handled yet. The modal question can process that signal first.
-    dialog._undo_worker = object()
+    class _FinishedWorker:
+        def __init__(self) -> None:
+            self.wait_calls = 0
+
+        def wait(self) -> bool:
+            self.wait_calls += 1
+            return True
+
+    worker = _FinishedWorker()
+    dialog._undo_worker = worker
     started = []
     monkeypatch.setattr(
         dialog,
@@ -545,6 +641,7 @@ def test_changed_prompt_survives_a_finished_signal_during_the_question(
             [(9, UndoResult(False, "destination changed", "CHANGED"))]
         )
 
+        assert worker.wait_calls == 1
         assert started == [([9], True)]
         assert dialog._pending_force_id is None
     finally:

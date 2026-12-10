@@ -87,8 +87,23 @@ def _link_or_rename_exclusive(source: str, destination: str) -> None:
         os.rename(source, destination)
         return
 
+    _hard_link_then_unlink(source, destination)
+
+
+def _hard_link_then_unlink(source: str, destination: str) -> None:
+    """Create a destination hard link and roll it back if source removal fails."""
     os.link(source, destination)
-    os.unlink(source)
+    try:
+        os.unlink(source)
+    except OSError:
+        try:
+            os.unlink(destination)
+        except OSError as cleanup_error:
+            logger.error(
+                f"Could not remove destination link '{destination}' "
+                f"after source deletion failed: {cleanup_error}"
+            )
+        raise
 
 
 def _copy_to_temp(source: str, destination: str) -> str:
@@ -98,10 +113,9 @@ def _copy_to_temp(source: str, destination: str) -> str:
         prefix=".fileorganizer-", suffix=".tmp", dir=parent
     )
     try:
-        with open(source, "rb") as source_handle, os.fdopen(
-            handle, "wb"
-        ) as temp_handle:
-            shutil.copyfileobj(source_handle, temp_handle, length=1024 * 1024)
+        with os.fdopen(handle, "wb") as temp_handle:
+            with open(source, "rb") as source_handle:
+                shutil.copyfileobj(source_handle, temp_handle, length=1024 * 1024)
             temp_handle.flush()
             os.fsync(temp_handle.fileno())
 
@@ -122,8 +136,6 @@ def _copy_to_temp(source: str, destination: str) -> str:
 
         return temp_path
     except BaseException:
-        with contextlib.suppress(OSError):
-            os.close(handle)
         _remove_if_present(temp_path)
         raise
 

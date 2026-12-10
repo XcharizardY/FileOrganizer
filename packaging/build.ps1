@@ -8,32 +8,43 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 
+function Invoke-NativeCommand {
+    param(
+        [Parameter(Mandatory = $true)][scriptblock]$Command,
+        [Parameter(Mandatory = $true)][string]$Description
+    )
+    # Windows PowerShell 5.1 turns native stderr output into a terminating
+    # error when ErrorActionPreference is Stop, even for successful commands.
+    # Merge the streams and check the real exit code instead.
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $Command 2>&1 | Out-Host
+    }
+    finally {
+        $ErrorActionPreference = $previous
+    }
+    if ($LASTEXITCODE -ne 0) {
+        throw "$Description failed with exit code $LASTEXITCODE"
+    }
+}
+
 try {
     if (-not $SkipChecks) {
         Write-Host "Running tests..."
-        python -m pytest -q
-        if ($LASTEXITCODE -ne 0) {
-            throw "Tests failed with exit code $LASTEXITCODE"
-        }
+        Invoke-NativeCommand { python -m pytest -q } "Tests"
 
         Write-Host "Running Ruff..."
-        python -m ruff check src tests
-        if ($LASTEXITCODE -ne 0) {
-            throw "Ruff failed with exit code $LASTEXITCODE"
-        }
+        Invoke-NativeCommand { python -m ruff check src tests } "Ruff"
 
         Write-Host "Running mypy..."
-        python -m mypy
-        if ($LASTEXITCODE -ne 0) {
-            throw "mypy failed with exit code $LASTEXITCODE"
-        }
+        Invoke-NativeCommand { python -m mypy } "mypy"
     }
 
     Write-Host "Building FileOrganizerStealth with PyInstaller..."
-    python -m PyInstaller --noconfirm --clean --distpath dist --workpath build packaging\FileOrganizerStealth.spec
-    if ($LASTEXITCODE -ne 0) {
-        throw "PyInstaller failed with exit code $LASTEXITCODE"
-    }
+    Invoke-NativeCommand {
+        python -m PyInstaller --noconfirm --clean --distpath dist --workpath build packaging\FileOrganizerStealth.spec
+    } "PyInstaller"
 
     $exe = Join-Path $root "dist\FileOrganizerStealth\FileOrganizerStealth.exe"
     if (-not (Test-Path $exe)) {
@@ -55,10 +66,7 @@ try {
         }
 
         Write-Host "Compiling installer with Inno Setup..."
-        & $iscc "packaging\FileOrganizerStealth.iss"
-        if ($LASTEXITCODE -ne 0) {
-            throw "Inno Setup failed with exit code $LASTEXITCODE"
-        }
+        Invoke-NativeCommand { & $iscc "packaging\FileOrganizerStealth.iss" } "Inno Setup"
         Write-Host "Installer written to dist\installer"
     }
 }

@@ -37,6 +37,8 @@ CREATE TABLE IF NOT EXISTS project_documents (
 class DashboardBridge:
     def __init__(self, db_path: str):
         self.db_path = db_path
+        self.last_error = ""
+        self.last_error_permanent = False
         if db_path != ":memory:" and not os.path.isfile(db_path):
             raise FileNotFoundError(
                 f"Dashboard database does not exist: {db_path}"
@@ -48,13 +50,14 @@ class DashboardBridge:
         conn = sqlite3.connect(self.db_path, timeout=10.0)
         try:
             conn.execute("PRAGMA busy_timeout = 5000;")
+            conn.execute("PRAGMA foreign_keys = ON;")
             conn.row_factory = sqlite3.Row
         except sqlite3.Error:
             conn.close()
             raise
         return conn
 
-    def _ensure_schema(self):
+    def _ensure_schema(self) -> None:
         try:
             with closing(self._get_connection()) as conn:
                 conn.executescript(SCHEMA)
@@ -62,7 +65,7 @@ class DashboardBridge:
         except sqlite3.Error as e:
             logger.error(f"Failed to ensure schema: {e}")
 
-    def get_active_projects(self) -> list[dict]:
+    def get_active_projects(self) -> list[dict[str, object]]:
         """Fetch active projects + client names to match against filenames."""
         try:
             with closing(self._get_connection()) as conn:
@@ -89,6 +92,8 @@ class DashboardBridge:
         file_type: str | None = None,
     ) -> int | None:
         """Insert a routed-file record and return its row id."""
+        self.last_error = ""
+        self.last_error_permanent = False
         try:
             with closing(self._get_connection()) as conn:
                 cursor = conn.execute(
@@ -109,7 +114,16 @@ class DashboardBridge:
                 )
                 conn.commit()
                 return int(cursor.lastrowid) if cursor.lastrowid else None
+        except sqlite3.IntegrityError as e:
+            # A deleted project/client or another constraint violation will
+            # never succeed on retry. Report it separately so the queue can
+            # discard this row and continue with newer documents.
+            self.last_error = str(e)
+            self.last_error_permanent = True
+            logger.warning(f"Dashboard rejected document '{file_name}': {e}")
+            return None
         except sqlite3.Error as e:
+            self.last_error = str(e)
             logger.error(f"Failed to log document '{file_name}': {e}")
             return None
 
@@ -136,9 +150,11 @@ class DashboardBridge:
                         """,
                         (new_source_path, row_id),
                     )
-                    if cursor.rowcount:
-                        conn.commit()
-                        return True
+                    conn.commit()
+                    # A zero row count means the stored row id no longer
+                    # exists. Do not fall back to a path match: another move
+                    # may own that path now.
+                    return bool(cursor.rowcount)
                 cursor = conn.execute(
                     """
                     UPDATE project_documents

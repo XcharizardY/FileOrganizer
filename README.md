@@ -31,7 +31,9 @@ system tray and reports through tray notifications and a local log.
 - Optional launch at Windows login, written only when the setting changes
 - Optional FreelanceDashboard link that logs only files matched to a project
 - Rotating local log, move history, and settings stored in
-  `%APPDATA%\FileOrganizer`
+- Rotating local log, move history, and settings stored in
+  `%APPDATA%\FileOrganizer`; overwrite backups live under
+  `%LOCALAPPDATA%\FileOrganizer\backups`
 - Packaged Windows build with PyInstaller, plus an optional Inno Setup
   installer
 
@@ -226,8 +228,11 @@ Notes:
   `2026/12-December`. The date comes from the file's modified time.
 - `duplicate_policy` is `rename` (keep both), `skip` (leave the destination
   alone), or `overwrite` (move the old destination to a backup, then place the
-  new file). Overwrite backups stay on disk and are recorded in history so undo
-  can restore them. A backup is removed when its history entry is pruned.
+  new file). Overwrite backups are stored under
+  `%LOCALAPPDATA%\FileOrganizer\backups`, recorded in history, and kept
+  until undo needs them. A backup is removed together with its history entry
+  when the entry is pruned; backups left behind by a crash are cleaned up after
+  thirty days.
 - `ignore_patterns` are case-insensitive glob patterns matched against file
   names. `ignore_hidden` also skips Windows hidden/system files, dotfiles, and
   symlinks.
@@ -377,8 +382,15 @@ change your sync client.
 The rotating log is at
 `%APPDATA%\FileOrganizer\stealth_organizer.log`. It rotates at 2 MB and
 keeps three backups. It records lifecycle events, moved-file source and
-destination paths, skipped-file reasons (usually at debug level), and errors.
-Because full paths are recorded, review the log before sharing it.
+destination paths, the first time each file is skipped and why (repeat skips
+are only written at debug level), and errors. Because full paths are recorded,
+review the log before sharing it.
+
+Overwrite backups are stored under
+`%LOCALAPPDATA%\FileOrganizer\backups`. Backups created by older versions
+under `%APPDATA%\FileOrganizerStealth\backups` remain readable, so undo still
+works after upgrading. Orphaned backup files that no history row
+references are removed after thirty days.
 
 Move history is stored separately at
 `%APPDATA%\FileOrganizer\history.db` so undo works without the dashboard.

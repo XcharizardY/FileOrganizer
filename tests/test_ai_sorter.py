@@ -1,4 +1,5 @@
 import datetime
+import logging
 import os
 import time
 from pathlib import Path
@@ -216,6 +217,55 @@ def test_duplicate_policy_overwrite_keeps_a_recoverable_backup(tmp_path):
     backup = Path(actions[0]["backup_path"])
     assert backup.is_file()
     assert backup.read_text(encoding="utf-8") == "old"
+
+
+def test_overwrite_backup_is_stored_under_local_app_data(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    docs = tmp_path / "Docs"
+    docs.mkdir()
+    _aged_file(downloads, "report.pdf", "new")
+    (docs / "report.pdf").write_text("old", encoding="utf-8")
+
+    actions = sort_folder(
+        downloads,
+        use_chronological=False,
+        routing_map={"Documents": str(docs)},
+        duplicate_policy="overwrite",
+    )
+
+    backup = Path(actions[0]["backup_path"])
+    expected_root = tmp_path / "Local" / "FileOrganizerStealth" / "backups"
+    assert expected_root in backup.parents
+    assert tmp_path / "Roaming" not in backup.parents
+
+
+def test_repeated_skips_are_logged_only_once(tmp_path, caplog):
+    ai_sorter.reset_skip_log_cache()
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    docs = tmp_path / "Docs"
+    _aged_file(downloads, "draft-invoice.pdf")
+    caplog.set_level(logging.INFO, logger="stealth_organizer")
+
+    for _ in range(3):
+        actions = sort_folder(
+            downloads,
+            use_chronological=False,
+            routing_map={"Documents": str(docs)},
+            ignore_patterns=["draft-*"],
+        )
+        assert actions == []
+
+    records = [
+        record
+        for record in caplog.records
+        if "Skipping 'draft-invoice.pdf'" in record.getMessage()
+    ]
+    assert len(records) == 1
+    assert records[0].levelno == logging.INFO
 
 
 def test_ignore_patterns_keep_matching_files_in_place(tmp_path):

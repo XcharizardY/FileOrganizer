@@ -1,10 +1,11 @@
 """Filesystem locations for FileOrganizerStealth.
 
 Bundled assets stay with the application, while user data (config, move
-history, and logs) lives in %APPDATA%\\FileOrganizerStealth. Keeping user
-data out of the install directory means the app works when installed under
-Program Files, survives project-folder moves, and can be upgraded without
-overwriting settings.
+history, and logs) lives in %APPDATA%\\FileOrganizerStealth. Overwrite backups
+can contain large media files, so they live under %LOCALAPPDATA% instead of
+roaming with the user profile. Keeping user data out of the install directory
+means the app works when installed under Program Files, survives project-folder
+moves, and can be upgraded without overwriting settings.
 """
 
 from __future__ import annotations
@@ -43,6 +44,24 @@ def ensure_app_data_dir() -> Path:
     path = app_data_dir()
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def local_app_data_dir() -> Path:
+    """Return the local (non-roaming) data directory used for large files."""
+    base = os.environ.get("LOCALAPPDATA")
+    if not base:
+        return app_data_dir()
+    return Path(base) / APP_NAME
+
+
+def backups_dir() -> Path:
+    """Return the directory that holds overwrite backups."""
+    return local_app_data_dir() / "backups"
+
+
+def legacy_backups_dir() -> Path:
+    """Return the old roaming backup directory used by earlier versions."""
+    return app_data_dir() / "backups"
 
 
 def config_path() -> Path:

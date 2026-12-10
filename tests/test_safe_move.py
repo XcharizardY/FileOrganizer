@@ -31,6 +31,26 @@ def test_move_no_overwrite_refuses_existing_destination(tmp_path):
     assert destination.read_text(encoding="utf-8") == "old"
 
 
+def test_hard_link_move_rolls_back_if_source_unlink_fails(tmp_path, monkeypatch):
+    source = tmp_path / "source.txt"
+    destination = tmp_path / "destination.txt"
+    source.write_text("demo", encoding="utf-8")
+    real_unlink = safe_move.os.unlink
+
+    def failing_source_unlink(path):
+        if Path(path) == source:
+            raise OSError(errno.EACCES, "source is locked")
+        return real_unlink(path)
+
+    monkeypatch.setattr(safe_move.os, "unlink", failing_source_unlink)
+
+    with pytest.raises(OSError):
+        safe_move._hard_link_then_unlink(str(source), str(destination))
+
+    assert source.read_text(encoding="utf-8") == "demo"
+    assert not destination.exists()
+
+
 def test_copy_fallback_removes_source_after_verification(tmp_path, monkeypatch):
     source = tmp_path / "source.txt"
     destination = tmp_path / "destination.txt"

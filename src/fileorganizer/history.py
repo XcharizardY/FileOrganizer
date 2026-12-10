@@ -13,13 +13,17 @@ undone. The row is changed to ``MOVED`` only after the move succeeds.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
 import sqlite3
 import threading
+import time
+import weakref
 from collections.abc import Iterable
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
+from .app_paths import backups_dir, legacy_backups_dir
 from .logger_setup import get_logger
 from .safe_move import move_no_overwrite, remove_file
 
@@ -27,6 +31,9 @@ logger = get_logger()
 
 MAX_HISTORY_ROWS = 1000
 UNDOABLE_STATUSES = {"MOVED", "MISSING", "CHANGED", "PENDING"}
+FINGERPRINT_CHUNK_BYTES = 256 * 1024
+ORPHAN_BACKUP_RETENTION_SECONDS = 30 * 24 * 60 * 60
+MAX_DASHBOARD_RETRY_ATTEMPTS = 5
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS move_history (
@@ -42,7 +49,11 @@ CREATE TABLE IF NOT EXISTS move_history (
     file_size INTEGER,
     mtime_ns INTEGER,
     backup_path TEXT,
-    dashboard_row_id INTEGER
+    backup_size INTEGER,
+    backup_mtime_ns INTEGER,
+    backup_sha256 TEXT,
+    dashboard_row_id INTEGER,
+    dashboard_pending INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_move_history_moved_at
@@ -59,6 +70,18 @@ CREATE TABLE IF NOT EXISTS sort_exclusions (
 
 CREATE INDEX IF NOT EXISTS idx_sort_exclusions_key
     ON sort_exclusions(path_key);
+
+CREATE TABLE IF NOT EXISTS dashboard_retry (
+    history_id INTEGER PRIMARY KEY,
+    project_id INTEGER,
+    client_id INTEGER,
+    file_name TEXT NOT NULL,
+    dest_path TEXT NOT NULL,
+    category TEXT NOT NULL,
+    file_type TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT
+);
 """
 
 
@@ -78,6 +101,30 @@ def path_key(path: str | os.PathLike) -> str:
     return os.path.normcase(os.path.abspath(os.fspath(path)))
 
 
+class _ConnectionHolder:
+    """Own one thread's SQLite connection and close it when the thread ends.
+
+    The connection itself cannot be weakly referenced, so a small holder is
+    kept in thread-local storage. When the thread exits, Python clears its
+    thread-local values, the holder is collected, and ``__del__`` closes the
+    connection without requiring every caller to remember a cleanup method.
+    """
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self.connection = connection
+        self.closed = False
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        with contextlib.suppress(Exception):
+            self.connection.close()
+
+    def __del__(self) -> None:
+        self.close()
+
+
 class MoveHistory:
     def __init__(
         self,
@@ -86,14 +133,22 @@ class MoveHistory:
     ) -> None:
         self.db_path = os.fspath(db_path)
         self.max_rows = max(1, int(max_rows))
+        self._local = threading.local()
         self.last_error = ""
         parent = os.path.dirname(self.db_path)
         if parent:
             os.makedirs(parent, exist_ok=True)
-        self._local = threading.local()
-        self._connections: list[sqlite3.Connection] = []
+        self._connections: weakref.WeakSet[_ConnectionHolder] = weakref.WeakSet()
         self._connections_lock = threading.Lock()
         self._ensure_schema()
+
+    @property
+    def last_error(self) -> str:
+        return getattr(self._local, "last_error", "")
+
+    @last_error.setter
+    def last_error(self, value: str) -> None:
+        self._local.last_error = value
 
     # ---- connection management -----------------------------------------
     def _get_connection(self) -> sqlite3.Connection:
@@ -103,12 +158,15 @@ class MoveHistory:
         fresh one for every history row and every exclusion check was wasteful
         and could stall on a busy disk. One connection per thread keeps the
         existing thread-safety while avoiding repeated open/close cycles.
+        check_same_thread=False allows clean closure across threads on shutdown.
         """
-        connection = getattr(self._local, "connection", None)
-        if connection is not None:
-            return connection
+        holder = getattr(self._local, "holder", None)
+        if holder is not None and not holder.closed:
+            return holder.connection
 
-        connection = sqlite3.connect(self.db_path, timeout=10.0)
+        connection = sqlite3.connect(
+            self.db_path, timeout=10.0, check_same_thread=False
+        )
         try:
             connection.execute("PRAGMA journal_mode=WAL;")
             connection.execute("PRAGMA busy_timeout = 5000;")
@@ -116,31 +174,33 @@ class MoveHistory:
         except Exception:
             connection.close()
             raise
-        self._local.connection = connection
+        holder = _ConnectionHolder(connection)
+        self._local.holder = holder
         with self._connections_lock:
-            self._connections.append(connection)
+            self._connections.add(holder)
         return connection
 
-    def _reset_connection(self) -> None:
-        connection = getattr(self._local, "connection", None)
-        if connection is None:
+    def close_thread_connection(self) -> None:
+        """Close this thread's reusable connection, if one was opened."""
+        holder = getattr(self._local, "holder", None)
+        if holder is None:
             return
-        self._local.connection = None
+        self._local.holder = None
+        holder.close()
         with self._connections_lock:
-            if connection in self._connections:
-                self._connections.remove(connection)
-        with contextlib.suppress(sqlite3.Error):
-            connection.close()
+            self._connections.discard(holder)
+
+    def _reset_connection(self) -> None:
+        self.close_thread_connection()
 
     def close(self) -> None:
         """Close all thread connections. Used by tests and app shutdown."""
+        self.close_thread_connection()
         with self._connections_lock:
-            connections = list(self._connections)
+            holders = list(self._connections)
             self._connections.clear()
-        for connection in connections:
-            with contextlib.suppress(sqlite3.Error):
-                connection.close()
-        self._local.connection = None
+        for holder in holders:
+            holder.close()
 
     def _ensure_schema(self) -> None:
         try:
@@ -154,17 +214,60 @@ class MoveHistory:
                 "file_size": "INTEGER",
                 "mtime_ns": "INTEGER",
                 "backup_path": "TEXT",
+                "backup_size": "INTEGER",
+                "backup_mtime_ns": "INTEGER",
+                "backup_sha256": "TEXT",
                 "dashboard_row_id": "INTEGER",
+                "dashboard_pending": "INTEGER NOT NULL DEFAULT 0",
             }
             for name, kind in additions.items():
                 if name not in columns:
                     connection.execute(
                         f"ALTER TABLE move_history ADD COLUMN {name} {kind}"
                     )
+            retry_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(dashboard_retry)")
+            }
+            retry_additions = {
+                "attempts": "INTEGER NOT NULL DEFAULT 0",
+                "last_error": "TEXT",
+            }
+            for name, kind in retry_additions.items():
+                if name not in retry_columns:
+                    connection.execute(
+                        f"ALTER TABLE dashboard_retry ADD COLUMN {name} {kind}"
+                    )
             connection.commit()
         except (OSError, sqlite3.Error) as error:
             self.last_error = f"Move history is unavailable: {error}"
             logger.error(f"Failed to ensure move-history schema: {error}")
+
+    @staticmethod
+    def _file_fingerprint(path: str | os.PathLike) -> str | None:
+        """Return a cheap fingerprint for a backup file.
+
+        Reading very large media files end-to-end three times made overwrites
+        stall the watcher. Hashing the first and last 256 KiB still detects a
+        replaced or edited file (including one with restored metadata) while
+        keeping the work bounded.
+        """
+        digest = hashlib.sha256()
+        try:
+            with open(path, "rb") as source:
+                head = source.read(FINGERPRINT_CHUNK_BYTES)
+                digest.update(head)
+                try:
+                    source.seek(-FINGERPRINT_CHUNK_BYTES, os.SEEK_END)
+                except OSError:
+                    tail = b""
+                else:
+                    tail = source.read(FINGERPRINT_CHUNK_BYTES)
+                if tail and tail != head:
+                    digest.update(tail)
+        except OSError:
+            return None
+        return digest.hexdigest()
 
     @staticmethod
     def _file_signature(
@@ -175,6 +278,30 @@ class MoveHistory:
         except OSError:
             return None, None
         return stat_result.st_size, stat_result.st_mtime_ns
+
+    def _backup_changed(
+        self,
+        row: sqlite3.Row,
+        backup: str | os.PathLike,
+    ) -> bool:
+        stored_size = row["backup_size"]
+        stored_mtime = row["backup_mtime_ns"]
+        current_size, current_mtime = self._file_signature(backup)
+        if (
+            stored_size is None
+            or stored_mtime is None
+            or current_size is None
+            or current_mtime is None
+            or current_size != stored_size
+            or current_mtime != stored_mtime
+        ):
+            return True
+        stored_fingerprint = row["backup_sha256"]
+        if stored_fingerprint is None:
+            # Rows created before fingerprints were stored can still be
+            # verified by their size and modification time.
+            return False
+        return self._file_fingerprint(backup) != stored_fingerprint
 
     # ---- exclusions ------------------------------------------------------
     def _remove_exclusion(
@@ -242,23 +369,34 @@ class MoveHistory:
         """Persistently leave this file alone until it changes."""
         return self.exclude_paths([path])
 
-    def exclude_paths(
+    def exclude_signatures(
         self,
-        paths: Iterable[str | os.PathLike],
+        entries: Iterable[tuple[str | os.PathLike, int | None, int | None]],
     ) -> bool:
-        """Persistently leave several files alone in one transaction."""
+        """Persistently leave several pre-scanned files alone in one transaction."""
         try:
             connection = self._get_connection()
-            for path in paths:
-                self._add_exclusion(connection, path)
+            for path, file_size, mtime_ns in entries:
+                self._write_exclusion(connection, path, file_size, mtime_ns)
             connection.commit()
             self.last_error = ""
             return True
         except (OSError, sqlite3.Error) as error:
             self.last_error = f"Sort exclusions could not be saved: {error}"
-            logger.error(f"Failed to exclude files from sorting: {error}")
+            logger.error(f"Failed to exclude pre-scanned files from sorting: {error}")
             self._reset_connection()
             return False
+
+    def exclude_paths(
+        self,
+        paths: Iterable[str | os.PathLike],
+    ) -> bool:
+        """Persistently leave several files alone in one transaction."""
+        items: list[tuple[str | os.PathLike, int | None, int | None]] = []
+        for path in paths:
+            file_size, mtime_ns = self._file_signature(path)
+            items.append((path, file_size, mtime_ns))
+        return self.exclude_signatures(items)
 
     def clear_exclusion(self, path: str | os.PathLike) -> bool:
         try:
@@ -371,6 +509,35 @@ class MoveHistory:
             self._reset_connection()
             return None
 
+    def record_backup(
+        self,
+        record_id: int,
+        backup_path: str,
+        original_path: str,
+    ) -> bool:
+        """Record the planned backup path and original file signature."""
+        file_size, mtime_ns = self._file_signature(original_path)
+        file_fingerprint = self._file_fingerprint(original_path)
+        try:
+            connection = self._get_connection()
+            connection.execute(
+                """
+                UPDATE move_history
+                SET backup_path = ?, backup_size = ?, backup_mtime_ns = ?,
+                    backup_sha256 = ?
+                WHERE id = ?
+                """,
+                (str(backup_path), file_size, mtime_ns, file_fingerprint, record_id),
+            )
+            connection.commit()
+            self.last_error = ""
+            return True
+        except (OSError, sqlite3.Error) as error:
+            self.last_error = f"The overwrite backup could not be recorded: {error}"
+            logger.warning(f"Could not record backup for move {record_id}: {error}")
+            self._reset_connection()
+            return False
+
     def complete_move(
         self,
         record_id: int,
@@ -379,16 +546,29 @@ class MoveHistory:
     ) -> bool:
         """Mark a pre-recorded move as MOVED and store its file signature."""
         file_size, mtime_ns = self._file_signature(dest_path)
+        backup_size, backup_mtime = (
+            self._file_signature(backup_path) if backup_path else (None, None)
+        )
         try:
             connection = self._get_connection()
             connection.execute(
                 """
                 UPDATE move_history
                 SET dest_path = ?, status = 'MOVED', file_size = ?,
-                    mtime_ns = ?, backup_path = ?
+                    mtime_ns = ?, backup_path = COALESCE(?, backup_path),
+                    backup_size = COALESCE(?, backup_size),
+                    backup_mtime_ns = COALESCE(?, backup_mtime_ns)
                 WHERE id = ?
                 """,
-                (str(dest_path), file_size, mtime_ns, backup_path, record_id),
+                (
+                    str(dest_path),
+                    file_size,
+                    mtime_ns,
+                    backup_path,
+                    backup_size,
+                    backup_mtime,
+                    record_id,
+                ),
             )
             connection.commit()
             self.last_error = ""
@@ -404,9 +584,18 @@ class MoveHistory:
             return False
 
     def cancel_move(self, record_id: int) -> bool:
-        """Remove a PENDING row after the move itself failed."""
+        """Remove a failed PENDING move unless its overwrite backup remains."""
         try:
             connection = self._get_connection()
+            row = connection.execute(
+                "SELECT backup_path FROM move_history "
+                "WHERE id = ? AND status = 'PENDING'",
+                (record_id,),
+            ).fetchone()
+            if row is not None and row["backup_path"] and os.path.isfile(
+                row["backup_path"]
+            ):
+                return True
             connection.execute(
                 "DELETE FROM move_history WHERE id = ? AND status = 'PENDING'",
                 (record_id,),
@@ -419,16 +608,24 @@ class MoveHistory:
             return False
 
     def cancel_pending(self, source_path: str) -> None:
-        """Remove placeholder rows for a source whose move did not complete."""
+        """Remove failed placeholders unless their overwrite backup remains."""
         try:
             connection = self._get_connection()
-            connection.execute(
+            rows = connection.execute(
                 """
-                DELETE FROM move_history
+                SELECT id, backup_path FROM move_history
                 WHERE status = 'PENDING' AND source_path = ?
                 """,
                 (str(source_path),),
-            )
+            ).fetchall()
+            for row in rows:
+                backup_path = row["backup_path"]
+                if backup_path and os.path.isfile(backup_path):
+                    continue
+                connection.execute(
+                    "DELETE FROM move_history WHERE id = ? AND status = 'PENDING'",
+                    (row["id"],),
+                )
             connection.commit()
         except (OSError, sqlite3.Error) as error:
             logger.error(
@@ -511,6 +708,159 @@ class MoveHistory:
             self._reset_connection()
             return 0
 
+    @staticmethod
+    def _discard_dashboard_retry(
+        connection: sqlite3.Connection,
+        record_id: int,
+    ) -> None:
+        connection.execute(
+            "DELETE FROM dashboard_retry WHERE history_id = ?", (record_id,)
+        )
+        connection.execute(
+            "UPDATE move_history SET dashboard_pending = 0 WHERE id = ?",
+            (record_id,),
+        )
+
+    def queue_dashboard_log(
+        self,
+        record_id: int,
+        project_id: int,
+        client_id: int | None,
+        file_name: str,
+        dest_path: str,
+        category: str,
+        file_type: str | None,
+    ) -> bool:
+        try:
+            connection = self._get_connection()
+            connection.execute(
+                "INSERT OR REPLACE INTO dashboard_retry "
+                "(history_id, project_id, client_id, file_name, dest_path, "
+                "category, file_type, attempts, last_error) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL)",
+                (record_id, project_id, client_id, file_name, dest_path, category, file_type),
+            )
+            connection.execute(
+                "UPDATE move_history SET dashboard_pending = 1 WHERE id = ?",
+                (record_id,),
+            )
+            connection.commit()
+            return True
+        except (OSError, sqlite3.Error) as error:
+            self.last_error = f"Dashboard retry could not be saved: {error}"
+            logger.error(self.last_error)
+            self._reset_connection()
+            return False
+
+    def pending_dashboard_logs(self) -> list[dict[str, Any]]:
+        try:
+            connection = self._get_connection()
+            rows = connection.execute(
+                "SELECT r.*, h.status AS move_status "
+                "FROM dashboard_retry r "
+                "LEFT JOIN move_history h ON h.id = r.history_id "
+                "ORDER BY r.history_id"
+            ).fetchall()
+            return [dict(row) for row in rows]
+        except (OSError, sqlite3.Error) as error:
+            self.last_error = f"Dashboard retries could not be read: {error}"
+            logger.error(self.last_error)
+            self._reset_connection()
+            return []
+
+    def complete_dashboard_log(self, record_id: int, dashboard_row_id: int) -> bool:
+        try:
+            connection = self._get_connection()
+            cursor = connection.execute(
+                "UPDATE move_history SET dashboard_row_id = ?, "
+                "dashboard_pending = 0 WHERE id = ? AND status != 'UNDONE'",
+                (dashboard_row_id, record_id),
+            )
+            connection.execute(
+                "DELETE FROM dashboard_retry WHERE history_id = ?", (record_id,)
+            )
+            connection.commit()
+            return cursor.rowcount > 0
+        except (OSError, sqlite3.Error) as error:
+            self.last_error = f"Dashboard retry could not be completed: {error}"
+            logger.error(self.last_error)
+            self._reset_connection()
+            return False
+
+    def discard_dashboard_log(self, record_id: int) -> bool:
+        """Forget a queued dashboard insert, for example after an undo."""
+        try:
+            connection = self._get_connection()
+            connection.execute(
+                "DELETE FROM dashboard_retry WHERE history_id = ?", (record_id,)
+            )
+            connection.execute(
+                "UPDATE move_history SET dashboard_pending = 0 WHERE id = ?",
+                (record_id,),
+            )
+            connection.commit()
+            return True
+        except (OSError, sqlite3.Error) as error:
+            logger.warning(
+                "Could not discard queued dashboard log for move %s: %s",
+                record_id,
+                error,
+            )
+            self._reset_connection()
+            return False
+
+    def fail_dashboard_log(
+        self,
+        record_id: int,
+        error: str,
+        permanent: bool = False,
+    ) -> bool:
+        """Record one failed dashboard insert and stop blocking newer rows.
+
+        A permanent failure (for example a project that no longer exists) is
+        dropped immediately. Transient failures are retried a few times before
+        being dropped so one bad row cannot block the queue forever.
+        """
+        try:
+            connection = self._get_connection()
+            row = connection.execute(
+                "SELECT attempts FROM dashboard_retry WHERE history_id = ?",
+                (record_id,),
+            ).fetchone()
+            attempts = int(row["attempts"]) + 1 if row is not None else 1
+            give_up = permanent or attempts >= MAX_DASHBOARD_RETRY_ATTEMPTS
+            if give_up:
+                connection.execute(
+                    "DELETE FROM dashboard_retry WHERE history_id = ?",
+                    (record_id,),
+                )
+                connection.execute(
+                    "UPDATE move_history SET dashboard_pending = 0 WHERE id = ?",
+                    (record_id,),
+                )
+                logger.warning(
+                    "Dropped dashboard log for move %s after %s attempt(s): %s",
+                    record_id,
+                    attempts,
+                    error,
+                )
+            else:
+                connection.execute(
+                    "UPDATE dashboard_retry SET attempts = ?, last_error = ? "
+                    "WHERE history_id = ?",
+                    (attempts, error, record_id),
+                )
+            connection.commit()
+            return not give_up
+        except (OSError, sqlite3.Error) as db_error:
+            logger.error(
+                "Could not record dashboard retry failure for move %s: %s",
+                record_id,
+                db_error,
+            )
+            self._reset_connection()
+            return False
+
     # ---- undo ------------------------------------------------------------
     def undo(self, record_id: int, force: bool = False) -> UndoResult:
         try:
@@ -533,6 +883,56 @@ class MoveHistory:
 
             source = Path(row["source_path"])
             destination = Path(row["dest_path"])
+            backup_value = row["backup_path"]
+            backup = Path(backup_value) if backup_value else None
+            backup_exists = backup is not None and backup.is_file()
+            interrupted_overwrite = (
+                row["status"] == "PENDING"
+                and backup_exists
+                and source.is_file()
+                and not destination.exists()
+            )
+            if interrupted_overwrite and backup is not None:
+                if self._backup_changed(row, backup):
+                    return UndoResult(
+                        False,
+                        "The saved previous destination backup changed since "
+                        "it was recorded, so it was not restored. The incoming "
+                        f"file is still at '{source}'. The backup remains at "
+                        f"'{backup}' for manual review.",
+                        "BACKUP_CHANGED",
+                    )
+                try:
+                    move_no_overwrite(backup, destination)
+                except OSError as error:
+                    logger.error(
+                        f"Could not recover interrupted overwrite backup "
+                        f"'{backup}': {error}"
+                    )
+                    return UndoResult(
+                        False,
+                        f"Could not restore the previous destination: {error}. "
+                        "The backup remains available.",
+                        "MOVE_FAILED",
+                    )
+                # The incoming file never left its source during this
+                # interrupted overwrite. Exclude it before committing recovery
+                # so the watcher cannot immediately repeat the overwrite.
+                self._add_exclusion(connection, source)
+                self._discard_dashboard_retry(connection, record_id)
+                connection.execute(
+                    "UPDATE move_history SET status = 'UNDONE', "
+                    "undone_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (record_id,),
+                )
+                connection.commit()
+                self.last_error = ""
+                return UndoResult(
+                    True,
+                    f"Restored the previous destination from '{backup.name}'. "
+                    f"The incoming file remains at '{source}'.",
+                    "UNDONE",
+                )
 
             if not destination.is_file():
                 if row["status"] != "MISSING":
@@ -564,10 +964,9 @@ class MoveHistory:
                     if not force:
                         return UndoResult(
                             False,
-                            "The destination file has changed since it was "
-                            "moved. Undo cancelled to avoid restoring the "
-                            "wrong file. Retry with 'Restore Anyway' if you "
-                            "are sure.",
+                            "The destination file changed since it was moved. "
+                            "Select Undo again to confirm moving the changed "
+                            "file back to its original location.",
                             "CHANGED",
                         )
 
@@ -618,29 +1017,37 @@ class MoveHistory:
             backup_value = row["backup_path"]
             if backup_value:
                 backup = Path(backup_value)
-                if backup.is_file() and not destination.exists():
-                    try:
-                        move_no_overwrite(backup, destination)
-                        backup_note = " The previous destination file was restored."
-                    except OSError as error:
+                if backup.is_file():
+                    if self._backup_changed(row, backup):
                         logger.warning(
-                            f"Could not restore overwrite backup "
-                            f"'{backup}': {error}"
+                            f"Overwrite backup '{backup}' changed since it was created; "
+                            "leaving in place without restoring"
                         )
+                        backup_note = " The previous destination file backup was modified and kept in place."
+                    elif not destination.exists():
+                        try:
+                            move_no_overwrite(backup, destination)
+                            backup_note = " The previous destination file was restored."
+                        except OSError as error:
+                            logger.warning(
+                                f"Could not restore overwrite backup "
+                                f"'{backup}': {error}"
+                            )
+                            backup_note = (
+                                " The previous destination file could not be "
+                                "restored; its backup is still available."
+                            )
+                    else:
                         backup_note = (
-                            " The previous destination file could not be "
-                            "restored; its backup is still available."
+                            " The previous destination file backup is still "
+                            "available."
                         )
-                elif backup.is_file():
-                    backup_note = (
-                        " The previous destination file backup is still "
-                        "available."
-                    )
                 else:
                     backup_note = (
                         " The file that was overwritten has no backup."
                     )
 
+            self._discard_dashboard_retry(connection, record_id)
             connection.execute(
                 """
                 UPDATE move_history
@@ -664,41 +1071,127 @@ class MoveHistory:
             )
 
     # ---- pruning ---------------------------------------------------------
+    def _remove_pruned_backup(self, row: sqlite3.Row) -> None:
+        backup_value = row["backup_path"]
+        if not backup_value:
+            return
+        backup = Path(backup_value)
+        if not backup.is_file():
+            return
+        if self._backup_changed(row, backup):
+            logger.warning(
+                "Not removing expired history backup '%s': the file was "
+                "modified since it was backed up",
+                backup,
+            )
+            return
+        logger.warning(
+            "Removing expired history backup after %s moves: '%s'",
+            self.max_rows,
+            backup,
+        )
+        try:
+            remove_file(backup)
+        except OSError as error:
+            logger.warning("Could not remove expired backup '%s': %s", backup, error)
+            return
+        with contextlib.suppress(OSError):
+            backup.parent.rmdir()
+
     def prune(self) -> None:
+        """Discard rows older than ``max_rows`` and their overwrite backups.
+
+        Rows must stay visible whenever their backup is still on disk; keeping
+        an undoable backup attached to a hidden row makes it impossible to
+        find again. Expired backups are removed with the row after verifying
+        that the file still matches the signature recorded before the move.
+        """
         try:
             connection = self._get_connection()
             rows = connection.execute(
                 """
-                SELECT backup_path FROM move_history
+                SELECT id, backup_path, backup_size, backup_mtime_ns,
+                       backup_sha256
+                FROM move_history
                 WHERE id NOT IN (
                     SELECT id FROM move_history ORDER BY id DESC LIMIT ?
                 )
                 """,
                 (self.max_rows,),
             ).fetchall()
-            connection.execute(
-                """
-                DELETE FROM move_history
-                WHERE id NOT IN (
-                    SELECT id FROM move_history ORDER BY id DESC LIMIT ?
-                )
-                """,
-                (self.max_rows,),
+            if not rows:
+                return
+            connection.executemany(
+                "DELETE FROM move_history WHERE id = ?",
+                [(row["id"],) for row in rows],
             )
             connection.commit()
-
-            for row in rows:
-                backup = row["backup_path"]
-                if not backup:
-                    continue
-                try:
-                    if os.path.isfile(backup):
-                        remove_file(backup)
-                except OSError as error:
-                    logger.warning(
-                        f"Could not remove pruned history backup "
-                        f"'{backup}': {error}"
-                    )
         except (OSError, sqlite3.Error) as error:
             logger.error(f"Failed to prune move history: {error}")
             self._reset_connection()
+            return
+
+        for row in rows:
+            self._remove_pruned_backup(row)
+
+    def cleanup_orphan_backups(
+        self,
+        max_age_seconds: int = ORPHAN_BACKUP_RETENTION_SECONDS,
+        roots: Iterable[str | os.PathLike] | None = None,
+    ) -> int:
+        """Remove backup files that no history row references.
+
+        Orphans can be left behind by a crash between moving the destination
+        and recording the move. They are only removed after the retention
+        period, using the file's creation/change time rather than its mtime
+        (the original file may be years old).
+        """
+        try:
+            connection = self._get_connection()
+            referenced = {
+                path_key(row["backup_path"])
+                for row in connection.execute(
+                    "SELECT backup_path FROM move_history "
+                    "WHERE backup_path IS NOT NULL AND backup_path != ''"
+                )
+            }
+        except (OSError, sqlite3.Error) as error:
+            logger.error("Could not list referenced backups: %s", error)
+            self._reset_connection()
+            return 0
+
+        if roots is None:
+            roots = (backups_dir(), legacy_backups_dir())
+        searched: set[str] = set()
+        removed = 0
+        for root_value in roots:
+            root = Path(root_value)
+            root_key = path_key(root)
+            if root_key in searched or not root.is_dir():
+                continue
+            searched.add(root_key)
+            for path in root.rglob("*"):
+                if not path.is_file() or path_key(path) in referenced:
+                    continue
+                try:
+                    age = time.time() - path.stat().st_ctime
+                except OSError:
+                    continue
+                if age < max_age_seconds:
+                    continue
+                try:
+                    remove_file(path)
+                    removed += 1
+                    logger.warning("Removed orphaned overwrite backup '%s'", path)
+                except OSError as error:
+                    logger.warning(
+                        "Could not remove orphaned backup '%s': %s", path, error
+                    )
+            for folder in sorted(
+                (item for item in root.rglob("*") if item.is_dir()),
+                key=lambda item: len(item.parts),
+                reverse=True,
+            ):
+                with contextlib.suppress(OSError):
+                    folder.rmdir()
+        return removed

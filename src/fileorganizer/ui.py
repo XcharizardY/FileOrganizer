@@ -7,7 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QStandardPaths, Qt
+from PyQt6.QtCore import QStandardPaths, Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QFocusEvent, QIcon, QMouseEvent, QWheelEvent
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -40,6 +40,41 @@ from .locations import ICON_PATH, STARTUP_TARGET
 from .logger_setup import LOG_PATH, get_logger
 
 logger = get_logger()
+
+
+class ValidationWorker(QThread):
+    completed = pyqtSignal(object)
+
+    def __init__(
+        self, routing_map: dict[str, str], watch_folders: list[str]
+    ) -> None:
+        super().__init__()
+        self.routing_map = routing_map
+        self.watch_folders = watch_folders
+
+    def run(self) -> None:
+        try:
+            destination_errors: list[str] = []
+            for category, path in self.routing_map.items():
+                error = validate_destination(path)
+                if error:
+                    destination_errors.append(f"{category}: {error}")
+            watch_errors: list[str] = []
+            for index, folder in enumerate(self.watch_folders):
+                others = (
+                    self.watch_folders[:index] + self.watch_folders[index + 1 :]
+                )
+                error = validate_watch_folder(folder, self.routing_map, others)
+                if error:
+                    watch_errors.append(f"{folder}: {error}")
+            self.completed.emit((destination_errors, watch_errors))
+        except Exception as error:
+            # Never leave the Save dialog stuck disabled because the worker
+            # thread died before emitting a result.
+            logger.exception("Settings validation crashed")
+            self.completed.emit(
+                ([f"Validation failed unexpectedly: {error}"], [])
+            )
 
 
 def load_icon(*paths: str) -> QIcon:
@@ -289,6 +324,8 @@ class SettingsWindow(QDialog):
     ) -> None:
         super().__init__(parent)
         self.config = config
+        self._validation_worker: ValidationWorker | None = None
+        self._validation_result: tuple[list[str], list[str]] | None = None
         self._startup_available = startup_manager.is_available()
         self._initial_startup_checked = bool(
             self._startup_available and startup_manager.is_startup_enabled()
@@ -498,7 +535,7 @@ class SettingsWindow(QDialog):
         self.chk_hidden = QCheckBox("Skip hidden and system files")
         self.chk_hidden.setChecked(self.config.ignore_hidden)
         handling_layout.addWidget(self.chk_hidden)
-        handling_layout.addWidget(self._checkbox_hint("Also skips symlinks and files starting with a dot"))
+        handling_layout.addWidget(self._checkbox_hint("Also skips hidden and system files, symlinks, and dot-prefixed files"))
 
         handling_layout.addWidget(self._field_label("Ignore patterns"))
         self.txt_ignore_patterns = QLineEdit()
@@ -577,7 +614,7 @@ class SettingsWindow(QDialog):
             if self._initial_startup_checked and not self._startup_target_matches:
                 startup_layout.addWidget(self._checkbox_hint(
                     "The current startup entry points at a different copy of the app. "
-                    "Toggle this setting to point it at this copy."
+                    "Save updates the startup entry."
                 ))
         else:
             self.chk_startup.setChecked(False)
@@ -763,25 +800,20 @@ class SettingsWindow(QDialog):
             QMessageBox.warning(self, "Couldn't Open Log", f"Could not open the log file automatically.\n\nLocation: {LOG_PATH}\nError: {e}")
 
     def save_and_close(self) -> None:
-        ignore_patterns = [
-            pattern.strip()
-            for pattern in self.txt_ignore_patterns.text().split(",")
-            if pattern.strip()
-        ]
-        extension_map, extension_errors = parse_extension_map(
+        extension_errors = parse_extension_map(
             self.txt_extension_map.toPlainText()
-        )
+        )[1]
         routing_map = {
             cat: normalize_path(txt.text().strip())
             for cat, txt in self.path_inputs.items()
             if txt.text().strip()
         }
-        destination_errors = []
-        for category, path in routing_map.items():
-            error = validate_destination(path)
-            if error:
-                destination_errors.append(f"{category}: {error}")
+        if self._validation_worker is not None:
+            return
 
+        watch_folders = [
+            normalize_path(text) for text in self._watch_folder_texts()
+        ]
         dashboard_path = (
             normalize_path(self.txt_db_path.text())
             if self.txt_db_path.text().strip()
@@ -793,33 +825,90 @@ class SettingsWindow(QDialog):
                 "The FreelanceDashboard database must be an existing "
                 f"freelance.db file:\n{dashboard_path}"
             )
-
-        watch_folders = [
-            normalize_path(text) for text in self._watch_folder_texts()
-        ]
-        watch_errors = []
-        for index, folder in enumerate(watch_folders):
-            others = watch_folders[:index] + watch_folders[index + 1:]
-            error = validate_watch_folder(folder, routing_map, others)
-            if error:
-                watch_errors.append(f"{folder}: {error}")
-
-        if destination_errors or watch_errors or dashboard_error or extension_errors:
+        if dashboard_error or extension_errors:
             sections = []
-            if watch_errors:
-                sections.append("Watch folders:\n" + "\n".join(watch_errors))
-            if destination_errors:
-                sections.append("Destinations:\n" + "\n".join(destination_errors))
             if dashboard_error:
                 sections.append("Dashboard:\n" + dashboard_error)
             if extension_errors:
                 sections.append("File types:\n" + "\n".join(extension_errors))
             QMessageBox.warning(
                 self,
-                "Invalid Folders",
-                "Fix these paths before saving:\n\n" + "\n\n".join(sections),
+                "Invalid Settings",
+                "Fix these settings before saving:\n\n" + "\n\n".join(sections),
             )
             return
+
+        self.setEnabled(False)
+        self.btn_save.setEnabled(False)
+        self.btn_save.setText("Checking folders...")
+        self._validation_worker = ValidationWorker(routing_map, watch_folders)
+        self._validation_worker.completed.connect(self._validation_completed)
+        self._validation_worker.finished.connect(self._validation_worker_finished)
+        self._validation_worker.start()
+
+    def _validation_completed(
+        self, result: tuple[list[str], list[str]]
+    ) -> None:
+        self._validation_result = result
+
+    def _validation_worker_finished(self) -> None:
+        worker = self._validation_worker
+        if worker is not None:
+            worker.wait()
+        self._validation_worker = None
+        result = self._validation_result
+        self._validation_result = None
+        if result is not None:
+            destination_errors, watch_errors = result
+            if destination_errors or watch_errors:
+                sections = []
+                if watch_errors:
+                    sections.append("Watch folders:\n" + "\n".join(watch_errors))
+                if destination_errors:
+                    sections.append("Destinations:\n" + "\n".join(destination_errors))
+                QMessageBox.warning(
+                    self,
+                    "Invalid Folders",
+                    "Fix these paths before saving:\n\n" + "\n\n".join(sections),
+                )
+            else:
+                self._apply_validated_settings()
+        else:
+            QMessageBox.warning(
+                self,
+                "Validation Failed",
+                "The folder check did not finish, so the settings were not "
+                "saved. Try again or review the log for details.",
+            )
+        self.setEnabled(True)
+        self.btn_save.setEnabled(True)
+        self.btn_save.setText("Save & Apply")
+
+    def reject(self) -> None:
+        if self._validation_worker is not None:
+            return
+        super().reject()
+
+    def _apply_validated_settings(self) -> None:
+        ignore_patterns = [
+            pattern.strip()
+            for pattern in self.txt_ignore_patterns.text().split(",")
+            if pattern.strip()
+        ]
+        extension_map, _extension_errors = parse_extension_map(
+            self.txt_extension_map.toPlainText()
+        )
+        routing_map = {
+            cat: normalize_path(txt.text().strip())
+            for cat, txt in self.path_inputs.items()
+            if txt.text().strip()
+        }
+        dashboard_path = (
+            normalize_path(self.txt_db_path.text())
+            if self.txt_db_path.text().strip()
+            else ""
+        )
+        watch_folders = [normalize_path(text) for text in self._watch_folder_texts()]
 
         self.config = replace(
             self.config,
@@ -837,7 +926,11 @@ class SettingsWindow(QDialog):
 
         if self._startup_available:
             desired_startup = self.chk_startup.isChecked()
-            if desired_startup != self._initial_startup_checked:
+            startup_already_correct = (
+                desired_startup == self._initial_startup_checked
+                and (not desired_startup or self._startup_target_matches)
+            )
+            if not startup_already_correct:
                 if desired_startup:
                     if not startup_manager.enable_startup(STARTUP_TARGET):
                         logger.warning("Failed to enable startup registry entry")

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import datetime
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from PyQt6.QtCore import Qt, QThread, QUrl, pyqtSignal
 from PyQt6.QtGui import QCloseEvent, QDesktopServices
@@ -17,9 +19,10 @@ from PyQt6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
+    QWidget,
 )
 
-from .history import UndoResult
+from .history import UNDOABLE_STATUSES, MoveHistory, UndoResult
 from .logger_setup import get_logger
 
 STATUS_LABELS = {
@@ -27,9 +30,9 @@ STATUS_LABELS = {
     "UNDONE": "Undone",
     "MISSING": "Missing",
     "CHANGED": "Changed",
+    "BACKUP_CHANGED": "Backup changed",
     "PENDING": "Interrupted",
 }
-UNDOABLE_STATUSES = {"MOVED", "MISSING", "CHANGED", "PENDING"}
 
 logger = get_logger()
 
@@ -45,11 +48,11 @@ class UndoWorker(QThread):
 
     def __init__(
         self,
-        history,
+        history: MoveHistory,
         record_ids: list[int],
-        on_undone=None,
+        on_undone: Callable[[dict[str, Any]], None] | None = None,
         force: bool = False,
-        parent=None,
+        parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.history = history
@@ -58,26 +61,29 @@ class UndoWorker(QThread):
         self.force = force
 
     def run(self) -> None:
-        results: list[tuple[int, UndoResult]] = []
-        for record_id in self.record_ids:
-            try:
-                result = self.history.undo(record_id, force=self.force)
-            except Exception as error:
-                logger.exception(f"Unexpected undo failure for record {record_id}")
-                result = UndoResult(
-                    False, f"Could not undo the move: {error}", "ERROR"
-                )
-            if result.success and self.on_undone is not None:
+        try:
+            results: list[tuple[int, UndoResult]] = []
+            for record_id in self.record_ids:
                 try:
-                    record = self.history.get(record_id)
-                    self.on_undone(record or {"id": record_id})
-                except Exception as error:  # noqa: BLE001
-                    logger.warning(f"Post-undo callback failed: {error}")
-            results.append((record_id, result))
-        self.completed.emit(results)
+                    result = self.history.undo(record_id, force=self.force)
+                except Exception as error:
+                    logger.exception(f"Unexpected undo failure for record {record_id}")
+                    result = UndoResult(
+                        False, f"Could not undo the move: {error}", "ERROR"
+                    )
+                if result.success and self.on_undone is not None:
+                    try:
+                        record = self.history.get(record_id)
+                        self.on_undone(record or {"id": record_id})
+                    except Exception as error:  # noqa: BLE001
+                        logger.warning(f"Post-undo callback failed: {error}")
+                results.append((record_id, result))
+            self.completed.emit(results)
+        finally:
+            self.history.close_thread_connection()
 
 
-def _local_time(value) -> str:
+def _local_time(value: object) -> str:
     text = str(value or "")
     if not text:
         return ""
@@ -91,11 +97,16 @@ def _local_time(value) -> str:
 
 
 class HistoryDialog(QDialog):
-    def __init__(self, history, parent=None, on_undone=None):
+    def __init__(
+        self,
+        history: MoveHistory,
+        parent: QWidget | None = None,
+        on_undone: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
         super().__init__(parent)
         self.history = history
         self.on_undone = on_undone
-        self.records = {}
+        self.records: dict[int, dict[str, Any]] = {}
         self.limit = 200
         self._more_available = False
         self._undo_worker: UndoWorker | None = None
@@ -224,13 +235,16 @@ class HistoryDialog(QDialog):
 
         self.refresh()
 
-    def refresh(self):
+    def refresh(self) -> None:
         records = self.history.recent(self.limit)
-        self.records = {record["id"]: record for record in records}
+        self.records = {
+            int(str(record["id"])): record for record in records
+        }
         self.table.setRowCount(len(records))
 
         for row_index, record in enumerate(records):
-            status = STATUS_LABELS.get(record.get("status", ""), record.get("status", ""))
+            status_value = str(record.get("status", ""))
+            status = STATUS_LABELS.get(status_value, status_value)
             values = (
                 _local_time(record.get("moved_at", "")),
                 record.get("file_name", ""),
@@ -251,11 +265,11 @@ class HistoryDialog(QDialog):
         self.btn_more.setEnabled(self._more_available and not self._busy)
         self._update_buttons()
 
-    def show_older(self):
+    def show_older(self) -> None:
         self.limit = min(1000, self.limit + 200)
         self.refresh()
 
-    def _selected_record(self):
+    def _selected_record(self) -> dict[str, Any] | None:
         selection = self.table.selectionModel()
         if selection is None:
             return None
@@ -271,7 +285,7 @@ class HistoryDialog(QDialog):
     def _busy(self) -> bool:
         return self._undo_worker is not None
 
-    def _update_buttons(self):
+    def _update_buttons(self) -> None:
         record = self._selected_record()
         busy = self._busy
         can_undo = bool(record and record.get("status") in UNDOABLE_STATUSES)
@@ -324,7 +338,9 @@ class HistoryDialog(QDialog):
         self._update_buttons()
         worker.start()
 
-    def _undo_completed(self, results) -> None:
+    def _undo_completed(
+        self, results: list[tuple[int, UndoResult]] | None
+    ) -> None:
         if not results:
             return
         if (
@@ -342,8 +358,8 @@ class HistoryDialog(QDialog):
                     self,
                     "File Changed",
                     "The destination file changed after it was moved.\n\n"
-                    "Restore it anyway? This replaces the current destination "
-                    "file with the changed version at the original location.",
+                    "Restore it anyway? This will move the modified file "
+                    "back to its original location.",
                 )
             finally:
                 self._question_active = False
@@ -373,6 +389,11 @@ class HistoryDialog(QDialog):
         )
 
     def _undo_worker_finished(self) -> None:
+        worker = self._undo_worker
+        if worker is not None:
+            # Do not destroy the QThread wrapper while its OS thread is still
+            # winding down after emitting finished.
+            worker.wait()
         self._undo_worker = None
         if self._question_active:
             return
@@ -385,14 +406,14 @@ class HistoryDialog(QDialog):
         self.refresh()
         self._update_buttons()
 
-    def undo_selected(self):
+    def undo_selected(self) -> None:
         record = self._selected_record()
         if not record:
             QMessageBox.information(self, "Undo Move", "Select a move to undo.")
             return
         self._start_undo([int(record["id"])])
 
-    def undo_all_listed(self):
+    def undo_all_listed(self) -> None:
         candidates = [
             record
             for record in self.records.values()
@@ -414,7 +435,7 @@ class HistoryDialog(QDialog):
             return
         self._start_undo([int(record["id"]) for record in candidates])
 
-    def allow_resorting(self):
+    def allow_resorting(self) -> None:
         record = self._selected_record()
         if not record or record.get("status") != "UNDONE":
             return
@@ -426,7 +447,7 @@ class HistoryDialog(QDialog):
         )
         self.refresh()
 
-    def allow_all_resorting(self):
+    def allow_all_resorting(self) -> None:
         count = self.history.clear_all_exclusions()
         QMessageBox.information(
             self,
@@ -435,7 +456,7 @@ class HistoryDialog(QDialog):
         )
         self.refresh()
 
-    def open_selected_destination(self):
+    def open_selected_destination(self) -> None:
         record = self._selected_record()
         if not record:
             QMessageBox.information(

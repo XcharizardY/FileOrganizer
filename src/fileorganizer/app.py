@@ -8,7 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction
 from PyQt6.QtWidgets import (
     QApplication,
@@ -65,6 +65,7 @@ class PreviewThread(QThread):
         self.config = config
         self.unseen_folders = unseen_folders
         self.history = history
+        self.failure_message: str | None = None
 
     def run(self) -> None:
         try:
@@ -78,7 +79,7 @@ class PreviewThread(QThread):
                 if not self.isInterruptionRequested() and Path(folder).is_dir()
             ]
             planned: list[dict[str, Any]] = []
-            existing: list[str] = []
+            existing: list[tuple[str, int, int]] = []
             for folder in available:
                 if self.isInterruptionRequested():
                     return
@@ -104,11 +105,15 @@ class PreviewThread(QThread):
                 )
                 try:
                     with os.scandir(folder) as entries:
-                        existing.extend(
-                            entry.path
-                            for entry in entries
-                            if entry.is_file(follow_symlinks=False)
-                        )
+                        for entry in entries:
+                            if entry.is_file(follow_symlinks=False):
+                                try:
+                                    stat_result = entry.stat(follow_symlinks=False)
+                                except OSError:
+                                    continue
+                                existing.append(
+                                    (entry.path, stat_result.st_size, stat_result.st_mtime_ns)
+                                )
                 except OSError as error:
                     logger.warning(
                         f"Could not list '{folder}' for preview exclusions: {error}"
@@ -118,7 +123,10 @@ class PreviewThread(QThread):
         except Exception as error:  # noqa: BLE001
             logger.error(f"Could not build the first-scan preview: {error}")
             if not self.isInterruptionRequested():
+                self.failure_message = str(error)
                 self.preview_failed.emit(str(error))
+        finally:
+            self.history.close_thread_connection()
 
 
 class WatcherThread(QThread):
@@ -156,7 +164,11 @@ class WatcherThread(QThread):
         self.files_organized.emit(count, sample)
 
     def run(self) -> None:
-        self.watcher.start_watching()
+        try:
+            self.watcher.start_watching()
+        finally:
+            if self.watcher.history is not None:
+                self.watcher.history.close_thread_connection()
 
     def retry_now(self) -> None:
         self.watcher.retry_now()
@@ -193,6 +205,9 @@ class StealthOrganizer:
         self.preview_required = False
         self._pending_start = False
         self._quitting = False
+        self._force_quit_timer: QTimer | None = None
+        self._preview_failure = ""
+        self._preview_result_pending = False
         self.waiting_count = 0
         self.failed_count = 0
         self.last_error = ""
@@ -292,6 +307,9 @@ class StealthOrganizer:
         history_failed = bool(
             self.thread and self.thread.watcher.history_failed
         )
+        engine_failed = bool(
+            self.thread and self.thread.watcher.engine_failed
+        )
 
         if folder_count and self.is_paused:
             self.status_action.setText("Paused")
@@ -378,6 +396,12 @@ class StealthOrganizer:
                     "\nSorting is paused because the move history could not "
                     "be written. Use Scan Now after fixing the database."
                 )
+            if engine_failed:
+                status = "Paused - sorting engine error"
+                tooltip += (
+                    "\nSorting is paused after an internal sorter error. "
+                    "Use Scan Now to retry."
+                )
             if self.last_error:
                 tooltip += f"\nLast error: {self.last_error[:160]}"
             self.status_action.setText(status)
@@ -447,9 +471,12 @@ class StealthOrganizer:
         """
         if self.preview_thread is not None:
             if self.preview_thread.isRunning():
+                self._pending_start = True
                 return False
             # The worker has finished, but its queued finished signal has not
-            # been handled yet. Dropping the reference here is safe.
+            # been handled yet. Join it before dropping the reference so Qt
+            # never destroys a QThread while its OS thread is alive.
+            self.preview_thread.wait()
             self.preview_thread = None
         previewed = set(self.config.previewed_watch_folders)
         unseen = [
@@ -461,6 +488,8 @@ class StealthOrganizer:
             return True
 
         self.preview_required = False
+        self._preview_failure = ""
+        self._preview_result_pending = False
         self.preview_thread = PreviewThread(self.config, unseen, self.history)
         self.preview_thread.preview_ready.connect(self._show_preview)
         self.preview_thread.preview_failed.connect(self._preview_failed)
@@ -472,14 +501,43 @@ class StealthOrganizer:
         thread = self.preview_thread
         if thread is not None and thread.isRunning():
             return
+        if thread is not None:
+            thread.wait()
+        # A result or failure signal may still be waiting for the event loop.
+        # In that case the corresponding slot owns the restart decision; do
+        # not clear the thread or start a second preview underneath it.
+        if self._preview_result_pending:
+            return
+        thread_failure = (
+            thread.failure_message
+            if thread is not None
+            else ""
+        )
         self.preview_thread = None
+        failure = self._preview_failure or thread_failure or ""
+        self._preview_failure = ""
+        if self._force_quit_timer is not None:
+            self._force_quit_timer.stop()
+            self._force_quit_timer = None
         if self._quitting:
             self._maybe_finish_quit()
+        elif self.is_paused:
+            self._pending_start = False
+            self.update_tray_state()
+        elif failure:
+            # Do not retry automatically: a deterministic failure would loop
+            # forever. The tray keeps asking for Scan Now or Settings.
+            self._pending_start = False
+            self.preview_required = True
+            self.update_tray_state()
+        elif self._pending_start or self.preview_required:
+            self._pending_start = False
+            self.start_watching()
         else:
             self.update_tray_state()
 
     def _preview_failed(self, message: str) -> None:
-        self.preview_thread = None
+        self._preview_failure = message
         self.preview_required = True
         self.update_tray_state()
         self.tray.showMessage(
@@ -493,65 +551,70 @@ class StealthOrganizer:
         self,
         planned: list[MoveRecord],
         available: list[str],
-        existing: list[str],
+        existing: list[tuple[str, int, int]],
     ) -> None:
-        if self._quitting:
-            return
-        if self.is_paused:
-            self.preview_required = bool(available)
-            self.update_tray_state()
-            return
+        self._preview_result_pending = True
+        try:
+            if self._quitting:
+                return
+            if self.is_paused:
+                self.preview_required = bool(available)
+                self.update_tray_state()
+                return
 
-        choice = "organize"
-        if planned:
-            dialog = PreviewDialog(planned, self.ui_parent)
-            dialog.exec()
-            choice = dialog.choice
+            choice = "organize"
+            if planned:
+                dialog = PreviewDialog(planned, self.ui_parent)
+                dialog.exec()
+                choice = dialog.choice
 
-        if choice == "cancel":
-            self.preview_required = True
-            self.update_tray_state()
-            self.tray.showMessage(
-                "Preview Cancelled",
-                "No files were moved. Choose Scan Now or Resume Watching "
-                "when you are ready to decide.",
-                QSystemTrayIcon.MessageIcon.Information,
-                4000,
-            )
-            return
-
-        if choice == "leave":
-            if not self.history.exclude_paths(existing):
+            if choice == "cancel":
                 self.preview_required = True
                 self.update_tray_state()
                 self.tray.showMessage(
-                    "Could Not Save Preview Choice",
-                    "The existing files could not be added to the exclusion "
-                    "list, so watching was not started. Open Logs for details.",
-                    QSystemTrayIcon.MessageIcon.Warning,
-                    6000,
+                    "Preview Cancelled",
+                    "No files were moved. Choose Scan Now or Resume Watching "
+                    "when you are ready to decide.",
+                    QSystemTrayIcon.MessageIcon.Information,
+                    4000,
                 )
                 return
-            logger.info(
-                f"Left {len(existing)} existing file(s) in newly watched "
-                "folder(s) untouched"
-            )
 
-        self.config = replace(
-            self.config,
-            previewed_watch_folders=list(
-                dict.fromkeys(
-                    self.config.previewed_watch_folders + available
+            if choice == "leave":
+                if not self.history.exclude_signatures(existing):
+                    self.preview_required = True
+                    self.update_tray_state()
+                    self.tray.showMessage(
+                        "Could Not Save Preview Choice",
+                        "The existing files could not be added to the exclusion "
+                        "list, so watching was not started. Open Logs for details.",
+                        QSystemTrayIcon.MessageIcon.Warning,
+                        6000,
+                    )
+                    return
+                logger.info(
+                    f"Left {len(existing)} existing file(s) in newly watched "
+                    "folder(s) untouched"
                 )
-            ),
-        )
-        try:
-            self.save_config(self.config)
-        except (OSError, TypeError, ValueError) as e:
-            logger.error(f"Failed to save preview state: {e}")
 
-        self.preview_required = False
-        self.start_watching()
+            self.config = replace(
+                self.config,
+                previewed_watch_folders=list(
+                    dict.fromkeys(
+                        self.config.previewed_watch_folders + available
+                    )
+                ),
+            )
+            try:
+                self.save_config(self.config)
+            except (OSError, TypeError, ValueError) as e:
+                logger.error(f"Failed to save preview state: {e}")
+
+            self.preview_required = False
+            self._preview_failure = ""
+            self.start_watching()
+        finally:
+            self._preview_result_pending = False
 
     def start_watching(self) -> None:
         if self._quitting or self.is_paused:
@@ -630,7 +693,11 @@ class StealthOrganizer:
     def _watcher_finished(self, thread: WatcherThread) -> None:
         if thread is not self.thread:
             return
+        thread.wait()
         self.thread = None
+        if self._force_quit_timer is not None:
+            self._force_quit_timer.stop()
+            self._force_quit_timer = None
         if self._quitting:
             self._maybe_finish_quit()
             return
@@ -788,6 +855,34 @@ class StealthOrganizer:
             self.thread.request_stop()
         self.update_tray_state()
         self._maybe_finish_quit()
+        if self._quitting and (self.thread is not None or self.preview_thread is not None):
+            self._force_quit_timer = QTimer()
+            self._force_quit_timer.setSingleShot(True)
+            self._force_quit_timer.timeout.connect(self._offer_force_quit)
+            self._force_quit_timer.start(30000)
+
+    def _offer_force_quit(self) -> None:
+        if not self._quitting or (self.thread is None and self.preview_thread is None):
+            return
+        answer = QMessageBox.question(
+            self.ui_parent,
+            "Still stopping",
+            "A file operation is still blocked. Force quit now? An in-progress "
+            "move may be incomplete; use this only if the app remains stuck.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            # os._exit skips Qt's cleanup, which leaves a ghost tray icon until
+            # Explorer redraws it. Remove the icon before leaving.
+            self.tray.hide()
+            self.tray.setVisible(False)
+            self.app.processEvents()
+            os._exit(1)
+        self._force_quit_timer = QTimer()
+        self._force_quit_timer.setSingleShot(True)
+        self._force_quit_timer.timeout.connect(self._offer_force_quit)
+        self._force_quit_timer.start(30000)
 
     def _maybe_finish_quit(self) -> None:
         if not self._quitting:
