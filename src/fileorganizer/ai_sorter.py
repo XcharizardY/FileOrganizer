@@ -1,3 +1,4 @@
+import contextlib
 import datetime
 import fnmatch
 import hashlib
@@ -374,7 +375,7 @@ def get_unique_path(
     base_name, ext = _split_suffix(filepath.name, compound_suffixes)
     counter = 1
     new_path = target_dir / filepath.name
-    while new_path.exists() or new_path in reserved:
+    while os.path.lexists(new_path) or new_path in reserved:
         new_path = target_dir / _fit_unique_filename(base_name, ext, counter)
         counter += 1
     return new_path
@@ -494,15 +495,19 @@ def _choose_destination(
     if _same_path(destination, source):
         return None, False, "already in destination"
 
-    if not destination.exists() and destination not in reserved:
+    if not os.path.lexists(destination) and destination not in reserved:
         return destination, False, None
 
     if duplicate_policy == "skip":
         return None, False, "destination already exists"
 
     if duplicate_policy == "overwrite":
+        if destination.is_symlink():
+            return None, False, "destination path is a symlink"
         if destination.exists() and destination.is_dir():
             return None, False, "destination path is a directory"
+        if os.path.lexists(destination) and not destination.exists():
+            return None, False, "destination path already exists"
         if skip_cloud_only and _is_cloud_only_path(destination):
             # Hashing the old destination for the undo backup would download
             # this placeholder, so leave it for the user to pin or replace.
@@ -541,24 +546,30 @@ def _move_file(
         ).hexdigest()
         backup_dir = backups_dir() / backup_key
         backup_dir.mkdir(parents=True, exist_ok=True)
-        for _attempt in range(5):
-            candidate = get_unique_path(
-                backup_dir,
-                destination,
-                compound_suffixes=compound_suffixes,
-            )
-            try:
-                if on_backup_planned is not None:
-                    on_backup_planned(candidate)
-                move_no_overwrite(destination, candidate)
-                backup = candidate
-                break
-            except FileExistsError:
-                continue
-        else:
-            raise OSError(
-                f"Could not create backup for '{destination}'"
-            )
+        try:
+            for _attempt in range(5):
+                candidate = get_unique_path(
+                    backup_dir,
+                    destination,
+                    compound_suffixes=compound_suffixes,
+                )
+                try:
+                    if on_backup_planned is not None:
+                        on_backup_planned(candidate)
+                    move_no_overwrite(destination, candidate)
+                    backup = candidate
+                    break
+                except FileExistsError:
+                    continue
+            else:
+                raise OSError(
+                    f"Could not create backup for '{destination}'"
+                )
+        except BaseException:
+            if backup is None:
+                with contextlib.suppress(OSError):
+                    backup_dir.rmdir()
+            raise
 
     try:
         move_no_overwrite(source, destination)
