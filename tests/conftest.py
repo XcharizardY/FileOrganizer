@@ -1,4 +1,4 @@
-"""Shared pytest setup for the FileOrganizerStealth test suite."""
+"""Shared pytest setup for the FileOrganizer test suite."""
 
 import os
 import tempfile
@@ -14,7 +14,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 # call, so override it before importing any application modules.
 import fileorganizer.logger_setup as logger_setup
 
-logger_setup.LOG_PATH = str(Path(tempfile.gettempdir()) / "fileorganizer_stealth_pytest.log")
+logger_setup.LOG_PATH = str(Path(tempfile.gettempdir()) / "fileorganizer_pytest.log")
 
 
 @pytest.fixture(scope="session")

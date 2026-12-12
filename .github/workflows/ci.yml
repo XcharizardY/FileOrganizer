@@ -4,15 +4,40 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
-  test:
+  checks:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
       - run: python -m pip install -r requirements-dev.txt
       - run: python -m pytest -q
       - run: python -m ruff check src tests
       - run: python -m mypy
+
+  package:
+    runs-on: windows-latest
+    needs: checks
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - run: python -m pip install -r requirements-dev.txt
+      - name: Build Windows application
+        run: powershell -ExecutionPolicy Bypass -File packaging/build.ps1 -SkipChecks
+      - name: Upload packaged application
+        uses: actions/upload-artifact@v4
+        with:
+          name: FileOrganizer-Windows
+          path: dist/FileOrganizer/
+          if-no-files-found: error

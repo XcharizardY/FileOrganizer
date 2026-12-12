@@ -1,5 +1,5 @@
 {
-    "config_version": 5,
+    "config_version": 6,
     "watch_folders": [
         "C:\\Users\\Example\\Downloads"
     ],
@@ -25,6 +25,7 @@
         ".DS_Store"
     ],
     "ignore_hidden": true,
+    "skip_cloud_only": true,
     "min_file_age_seconds": 10,
     "previewed_watch_folders": [],
     "paused": false

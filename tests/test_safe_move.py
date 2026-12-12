@@ -63,6 +63,27 @@ def test_copy_fallback_removes_source_after_verification(tmp_path, monkeypatch):
     assert destination.read_text(encoding="utf-8") == "demo"
 
 
+def test_copy_fallback_rejects_source_mutation_during_copy(tmp_path, monkeypatch):
+    source = tmp_path / "source.txt"
+    destination = tmp_path / "destination.txt"
+    source.write_text("original", encoding="utf-8")
+    monkeypatch.setattr(safe_move, "_same_volume", lambda _a, _b: False)
+    real_fsync = safe_move.os.fsync
+
+    def mutate_source(file_descriptor):
+        real_fsync(file_descriptor)
+        source.write_text("changed while copy was in progress", encoding="utf-8")
+
+    monkeypatch.setattr(safe_move.os, "fsync", mutate_source)
+
+    with pytest.raises(OSError, match="source changed"):
+        move_no_overwrite(source, destination)
+
+    assert source.read_text(encoding="utf-8") == "changed while copy was in progress"
+    assert not destination.exists()
+    assert list(tmp_path.glob(".fileorganizer-*.tmp")) == []
+
+
 def test_failed_source_delete_removes_duplicate_destination(tmp_path, monkeypatch):
     source = tmp_path / "source.txt"
     destination = tmp_path / "destination.txt"

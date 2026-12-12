@@ -1,4 +1,4 @@
-"""Dialogs, settings, and reusable controls for FileOrganizerStealth."""
+"""Dialogs, settings, and reusable controls for FileOrganizer."""
 
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ from PyQt6.QtWidgets import (
 
 from . import startup_manager
 from .config_store import AppConfig
+from .dashboard_bridge import DashboardBridge
 from .destination_safety import (
     normalize_path,
     validate_destination,
@@ -46,11 +47,15 @@ class ValidationWorker(QThread):
     completed = pyqtSignal(object)
 
     def __init__(
-        self, routing_map: dict[str, str], watch_folders: list[str]
+        self,
+        routing_map: dict[str, str],
+        watch_folders: list[str],
+        dashboard_db_path: str = "",
     ) -> None:
         super().__init__()
         self.routing_map = routing_map
         self.watch_folders = watch_folders
+        self.dashboard_db_path = dashboard_db_path
 
     def run(self) -> None:
         try:
@@ -59,6 +64,14 @@ class ValidationWorker(QThread):
                 error = validate_destination(path)
                 if error:
                     destination_errors.append(f"{category}: {error}")
+            if self.dashboard_db_path:
+                dashboard_error = DashboardBridge.validate_database(
+                    self.dashboard_db_path
+                )
+                if dashboard_error:
+                    destination_errors.append(
+                        "FreelanceDashboard database: " + dashboard_error
+                    )
             watch_errors: list[str] = []
             for index, folder in enumerate(self.watch_folders):
                 others = (
@@ -334,7 +347,7 @@ class SettingsWindow(QDialog):
             self._startup_available
             and startup_manager.is_startup_enabled(STARTUP_TARGET)
         )
-        self.setWindowTitle("FileOrganizerStealth - Settings")
+        self.setWindowTitle("FileOrganizer - Settings")
 
         self.setWindowIcon(load_icon(ICON_PATH))
         self.setFixedSize(660, 760)
@@ -457,7 +470,7 @@ class SettingsWindow(QDialog):
         # ---- Card: Watched Folders ----------------------------------------
         watch_card, watch_layout = self._card()
         watch_layout.addWidget(self._section_title("Watched Folders"))
-        watch_layout.addWidget(self._section_hint("FileOrganizerStealth monitors these folders and sorts new files automatically."))
+        watch_layout.addWidget(self._section_hint("FileOrganizer monitors these folders and sorts new files automatically."))
 
         watch_row = QHBoxLayout()
         watch_row.setSpacing(10)
@@ -536,6 +549,20 @@ class SettingsWindow(QDialog):
         self.chk_hidden.setChecked(self.config.ignore_hidden)
         handling_layout.addWidget(self.chk_hidden)
         handling_layout.addWidget(self._checkbox_hint("Also skips hidden and system files, symlinks, and dot-prefixed files"))
+
+        self.chk_cloud = QCheckBox("Skip OneDrive/cloud-only files")
+        self.chk_cloud.setChecked(self.config.skip_cloud_only)
+        self.chk_cloud.setToolTip(
+            "Leaves files that are only in the cloud untouched. Reading or "
+            "copying a placeholder can download it."
+        )
+        handling_layout.addWidget(self.chk_cloud)
+        handling_layout.addWidget(
+            self._checkbox_hint(
+                "Prevents cloud placeholders from being downloaded. Turn off "
+                "only if you want the app to hydrate them."
+            )
+        )
 
         handling_layout.addWidget(self._field_label("Ignore patterns"))
         self.txt_ignore_patterns = QLineEdit()
@@ -624,7 +651,7 @@ class SettingsWindow(QDialog):
 
         logs_row = QHBoxLayout()
         logs_row.setSpacing(10)
-        logs_hint = self._section_hint("Errors and file moves are written to stealth_organizer.log")
+        logs_hint = self._section_hint("Errors and file moves are written to fileorganizer.log")
         btn_view_logs = QPushButton("View Logs")
         btn_view_logs.setObjectName("secondaryBtn")
         btn_view_logs.setFixedWidth(120)
@@ -819,16 +846,8 @@ class SettingsWindow(QDialog):
             if self.txt_db_path.text().strip()
             else ""
         )
-        dashboard_error = ""
-        if dashboard_path and not Path(dashboard_path).is_file():
-            dashboard_error = (
-                "The FreelanceDashboard database must be an existing "
-                f"freelance.db file:\n{dashboard_path}"
-            )
-        if dashboard_error or extension_errors:
+        if extension_errors:
             sections = []
-            if dashboard_error:
-                sections.append("Dashboard:\n" + dashboard_error)
             if extension_errors:
                 sections.append("File types:\n" + "\n".join(extension_errors))
             QMessageBox.warning(
@@ -841,7 +860,9 @@ class SettingsWindow(QDialog):
         self.setEnabled(False)
         self.btn_save.setEnabled(False)
         self.btn_save.setText("Checking folders...")
-        self._validation_worker = ValidationWorker(routing_map, watch_folders)
+        self._validation_worker = ValidationWorker(
+            routing_map, watch_folders, dashboard_path
+        )
         self._validation_worker.completed.connect(self._validation_completed)
         self._validation_worker.finished.connect(self._validation_worker_finished)
         self._validation_worker.start()
@@ -921,6 +942,7 @@ class SettingsWindow(QDialog):
             duplicate_policy=self.combo_duplicate.currentData() or "rename",
             min_file_age_seconds=self.spin_age.value(),
             ignore_hidden=self.chk_hidden.isChecked(),
+            skip_cloud_only=self.chk_cloud.isChecked(),
             ignore_patterns=ignore_patterns,
         )
 

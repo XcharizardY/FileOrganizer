@@ -124,13 +124,41 @@ def test_log_document_inserts_new_row(tmp_path):
     )
 
 
-def test_missing_projects_table_is_handled_gracefully(tmp_path):
-    db_path = tmp_path / "empty.db"
-    db_path.write_bytes(b"")
-    bridge = DashboardBridge(str(db_path))
+def test_unrelated_database_is_rejected_without_schema_changes(tmp_path):
+    db_path = tmp_path / "unrelated.db"
+    with sqlite3.connect(db_path) as connection:
+        connection.execute("CREATE TABLE personal_notes (id INTEGER PRIMARY KEY, body TEXT)")
+        connection.execute("INSERT INTO personal_notes (body) VALUES ('keep intact')")
 
-    assert bridge.get_active_projects() == []
-    assert _table_exists(db_path, "project_documents")
+    error = DashboardBridge.validate_database(str(db_path))
+
+    assert error is not None
+    assert "not a compatible" in error
+    with sqlite3.connect(db_path) as connection:
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        note = connection.execute("SELECT body FROM personal_notes").fetchone()
+    assert tables == {"personal_notes"}
+    assert note == ("keep intact",)
+
+
+def test_bridge_does_not_mutate_an_unrelated_database(tmp_path):
+    db_path = tmp_path / "unrelated.db"
+    with sqlite3.connect(db_path) as connection:
+        connection.execute("CREATE TABLE personal_notes (body TEXT)")
+
+    try:
+        DashboardBridge(str(db_path))
+    except ValueError as error:
+        assert "not a compatible" in str(error)
+    else:
+        raise AssertionError("Expected an incompatible database to be rejected")
+
+    assert not _table_exists(db_path, "project_documents")
 
 
 def test_missing_database_file_is_not_created(tmp_path):

@@ -1,5 +1,5 @@
 [project]
-name = "fileorganizerstealth"
+name = "fileorganizer"
 version = "1.0.0"
 description = "A quiet Windows tray utility that organizes files into configured folders."
 requires-python = ">=3.11"

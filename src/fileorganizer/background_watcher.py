@@ -33,6 +33,7 @@ class BackgroundWatcher:
         on_status: (
             Callable[[int, int, str, str], None] | None
         ) = None,
+        on_dashboard_lost: Callable[[int, str, str], None] | None = None,
     ) -> None:
         self.config = config
         self.history = history
@@ -43,6 +44,9 @@ class BackgroundWatcher:
         self.on_files_organized = on_files_organized
         # Callback(waiting, failed, last_error, unavailable_folders) - health.
         self.on_status = on_status
+        # Callback(total_lost, reason, error) when a queued dashboard entry is
+        # finally dropped. Called from this worker thread.
+        self.on_dashboard_lost = on_dashboard_lost
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
 
@@ -73,6 +77,8 @@ class BackgroundWatcher:
         self.history_error = ""
         self.engine_failed = False
         self.engine_error = ""
+        self.dashboard_lost_count = 0
+        self.dashboard_error = ""
 
     def _fail_history(self, message: str) -> None:
         self.history_failed = True
@@ -251,13 +257,44 @@ class BackgroundWatcher:
                     getattr(self.bridge, "last_error_permanent", False)
                 )
                 error = getattr(self.bridge, "last_error", "") or "unknown error"
-                self.history.fail_dashboard_log(
+                outcome = self.history.fail_dashboard_log(
                     history_id, str(error), permanent=permanent
                 )
-                if permanent:
-                    # This row can never be inserted. Continue with the rest
-                    # of the queue instead of blocking it forever.
+                if outcome.dropped:
+                    # The entry can never be inserted (permanent error) or has
+                    # exhausted the long retry window. Keep processing the
+                    # rest of the queue, but make sure the user is told.
+                    self.dashboard_lost_count += 1
+                    reason = (
+                        "permanent failure"
+                        if permanent
+                        else "retry limit reached"
+                    )
+                    self.dashboard_error = (
+                        f"{self.dashboard_lost_count} dashboard "
+                        f"{'entry was' if self.dashboard_lost_count == 1 else 'entries were'} "
+                        f"dropped ({reason}): {error}"
+                    )
+                    logger.error(self.dashboard_error)
+                    if self.on_dashboard_lost is not None:
+                        try:
+                            self.on_dashboard_lost(
+                                self.dashboard_lost_count, reason, str(error)
+                            )
+                        except Exception as callback_error:  # noqa: BLE001
+                            logger.error(
+                                "Dashboard-loss callback failed: %s",
+                                callback_error,
+                            )
                     continue
+                if not outcome.queued:
+                    # The failure state could not be persisted. Stop this pass
+                    # rather than hammering the same entry every scan.
+                    self.bridge = None
+                    self._bridge_retry_at = (
+                        time.monotonic() + DASHBOARD_RETRY_SECONDS
+                    )
+                    return
                 # The dashboard may be locked or offline; stop this pass and
                 # reconnect on the next scan.
                 self.bridge = None
@@ -359,6 +396,12 @@ class BackgroundWatcher:
                 or self.engine_error
                 or self.retry_tracker.last_error()
             )
+            if self.dashboard_error:
+                error = (
+                    f"{error}; {self.dashboard_error}"
+                    if error
+                    else self.dashboard_error
+                )
             try:
                 self.on_status(
                     self.retry_tracker.waiting_count(),
@@ -405,6 +448,7 @@ class BackgroundWatcher:
                     duplicate_policy=self.config.duplicate_policy,
                     ignore_patterns=self.config.ignore_patterns,
                     ignore_hidden=self.config.ignore_hidden,
+                    skip_cloud_only=self.config.skip_cloud_only,
                     min_file_age_seconds=self.config.min_file_age_seconds,
                     should_attempt=self._should_attempt,
                     is_stable=self.settle_tracker.is_stable,

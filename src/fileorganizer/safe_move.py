@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import hashlib
 import os
 import shutil
 import stat
@@ -106,30 +107,58 @@ def _hard_link_then_unlink(source: str, destination: str) -> None:
         raise
 
 
+def _sha256_file(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as file_handle:
+        for chunk in iter(lambda: file_handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _copy_to_temp(source: str, destination: str) -> str:
-    """Copy the source into a temporary file beside the destination."""
+    """Copy and verify content before allowing the source to be removed."""
     parent = os.path.dirname(destination) or "."
     handle, temp_path = tempfile.mkstemp(
         prefix=".fileorganizer-", suffix=".tmp", dir=parent
     )
     try:
+        before = os.stat(source, follow_symlinks=False)
+        if not stat.S_ISREG(before.st_mode):
+            raise OSError(errno.EINVAL, "Source is not a regular file", source)
+        copied_digest = hashlib.sha256()
         with os.fdopen(handle, "wb") as temp_handle:
             with open(source, "rb") as source_handle:
-                shutil.copyfileobj(source_handle, temp_handle, length=1024 * 1024)
+                for chunk in iter(
+                    lambda: source_handle.read(1024 * 1024), b""
+                ):
+                    copied_digest.update(chunk)
+                    temp_handle.write(chunk)
             temp_handle.flush()
             os.fsync(temp_handle.fileno())
 
-        source_size = os.path.getsize(source)
+        after = os.stat(source, follow_symlinks=False)
         copied_size = os.path.getsize(temp_path)
-        if source_size != copied_size:
+        if (
+            not stat.S_ISREG(after.st_mode)
+            or before.st_dev != after.st_dev
+            or before.st_ino != after.st_ino
+            or before.st_size != after.st_size
+            or before.st_mtime_ns != after.st_mtime_ns
+            or before.st_size != copied_size
+            # Re-read the source so a file changed during the copy is caught
+            # even if its metadata was preserved. This costs one extra pass
+            # over the source but is the only content-level guarantee.
+            or _sha256_file(source) != copied_digest.hexdigest()
+        ):
             raise OSError(
                 errno.EIO,
-                f"Copy verification failed ({copied_size} of {source_size} bytes)",
+                "Copy verification failed because the source changed or the "
+                "copied contents differ",
                 destination,
             )
 
         try:
-            shutil.copystat(source, temp_path)
+            shutil.copystat(source, temp_path, follow_symlinks=False)
         except OSError as error:
             # Metadata is nice to preserve but not worth failing the move.
             logger.debug(f"Could not copy metadata for '{source}': {error}")

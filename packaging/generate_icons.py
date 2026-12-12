@@ -10,9 +10,9 @@ from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / "assets"
-SOURCE = ASSETS / "FileOrganizerStealth.png"
+SOURCE = ASSETS / "FileOrganizer.png"
 TRAY = ASSETS / "tray_icon.png"
-ICO = ASSETS / "FileOrganizerStealth.ico"
+ICO = ASSETS / "FileOrganizer.ico"
 
 
 def square_icon(image: Image.Image, size: int, padding_ratio: float) -> Image.Image:

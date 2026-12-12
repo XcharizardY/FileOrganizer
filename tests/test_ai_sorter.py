@@ -3,6 +3,7 @@ import logging
 import os
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import fileorganizer.ai_sorter as ai_sorter
 from fileorganizer.ai_sorter import get_unique_path, resolve_metadata, sort_folder
@@ -111,6 +112,18 @@ def test_sort_by_extension_uses_chronological_folder_and_unique_name(tmp_path):
     assert (target_dir / "report.pdf").read_text(encoding="utf-8") == "old"
 
 
+def test_chronological_folder_uses_unknown_date_for_unrepresentable_mtime():
+    assert (
+        ai_sorter._chronological_subfolder(1e20)
+        == ai_sorter.CHRONOLOGICAL_UNKNOWN_FOLDER
+    )
+
+
+def test_format_mtime_falls_back_to_a_raw_value_when_needed():
+    assert ai_sorter._format_mtime(0)
+    assert ai_sorter._format_mtime(1e20) == repr(1e20)
+
+
 def test_move_failure_does_not_abort_other_files(tmp_path, monkeypatch):
     downloads = tmp_path / "Downloads"
     downloads.mkdir()
@@ -165,6 +178,49 @@ def test_get_unique_path_increments_counter(tmp_path):
     (target_dir / "photo (1).jpg").write_text("2", encoding="utf-8")
 
     assert get_unique_path(target_dir, source) == target_dir / "photo (2).jpg"
+
+
+def test_fit_unique_filename_respects_the_component_limit():
+    base_name = "a" * 250
+
+    fitted = ai_sorter._fit_unique_filename(base_name, ".pdf", 1)
+
+    assert fitted.endswith(" (1).pdf")
+    assert ai_sorter._utf16_units(fitted) <= ai_sorter.MAX_FILENAME_UNITS
+
+
+def test_get_unique_path_shortens_a_long_name(tmp_path, monkeypatch):
+    target_dir = tmp_path / "out"
+    target_dir.mkdir()
+    source = target_dir / ("a" * 250 + ".pdf")
+    reserved = {source}
+    # Avoid relying on long-path support just to make Path.exists() return
+    # False; the reserved set forces the collision path deterministically.
+    monkeypatch.setattr(Path, "exists", lambda self: False)
+
+    destination = get_unique_path(target_dir, source, reserved)
+
+    assert destination != source
+    assert destination.name.endswith(" (1).pdf")
+    assert ai_sorter._utf16_units(destination.name) <= ai_sorter.MAX_FILENAME_UNITS
+
+
+def test_get_unique_path_preserves_a_compound_suffix_when_shortening(tmp_path, monkeypatch):
+    target_dir = tmp_path / "out"
+    target_dir.mkdir()
+    source = target_dir / ("a" * 250 + ".tar.gz")
+    reserved = {source}
+    monkeypatch.setattr(Path, "exists", lambda self: False)
+
+    destination = get_unique_path(
+        target_dir,
+        source,
+        reserved,
+        compound_suffixes=(".tar.gz",),
+    )
+
+    assert destination.name.endswith(" (1).tar.gz")
+    assert ai_sorter._utf16_units(destination.name) <= ai_sorter.MAX_FILENAME_UNITS
 
 
 def _aged_file(folder: Path, name: str, content: str = "demo") -> Path:
@@ -237,7 +293,7 @@ def test_overwrite_backup_is_stored_under_local_app_data(tmp_path, monkeypatch):
     )
 
     backup = Path(actions[0]["backup_path"])
-    expected_root = tmp_path / "Local" / "FileOrganizerStealth" / "backups"
+    expected_root = tmp_path / "Local" / "FileOrganizer" / "backups"
     assert expected_root in backup.parents
     assert tmp_path / "Roaming" not in backup.parents
 
@@ -248,7 +304,7 @@ def test_repeated_skips_are_logged_only_once(tmp_path, caplog):
     downloads.mkdir()
     docs = tmp_path / "Docs"
     _aged_file(downloads, "draft-invoice.pdf")
-    caplog.set_level(logging.INFO, logger="stealth_organizer")
+    caplog.set_level(logging.INFO, logger="fileorganizer")
 
     for _ in range(3):
         actions = sort_folder(
@@ -321,6 +377,89 @@ def test_hidden_files_can_be_sorted_when_enabled(tmp_path):
     assert (docs / ".secret.pdf").is_file()
 
 
+def test_cloud_only_attribute_detection():
+    assert ai_sorter._is_cloud_only(
+        SimpleNamespace(st_file_attributes=ai_sorter.FILE_ATTRIBUTE_RECALL_ON_OPEN)
+    )
+    assert ai_sorter._is_cloud_only(
+        SimpleNamespace(
+            st_file_attributes=ai_sorter.FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+        )
+    )
+    assert ai_sorter._is_cloud_only(
+        SimpleNamespace(st_file_attributes=ai_sorter.FILE_ATTRIBUTE_OFFLINE)
+    )
+    assert not ai_sorter._is_cloud_only(
+        SimpleNamespace(st_file_attributes=0x20)
+    )
+    assert not ai_sorter._is_cloud_only(SimpleNamespace())
+
+
+def test_cloud_only_files_are_skipped_by_default(tmp_path, monkeypatch):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    docs = tmp_path / "Docs"
+    source = _aged_file(downloads, "report.pdf")
+    monkeypatch.setattr(ai_sorter, "_is_cloud_only", lambda stat_result: True)
+
+    actions = sort_folder(
+        downloads,
+        use_chronological=False,
+        routing_map={"Documents": str(docs)},
+        min_file_age_seconds=0,
+    )
+
+    assert actions == []
+    assert source.is_file()
+    assert not docs.exists()
+
+
+def test_cloud_only_files_can_be_sorted_when_disabled(tmp_path, monkeypatch):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    docs = tmp_path / "Docs"
+    _aged_file(downloads, "report.pdf")
+    monkeypatch.setattr(ai_sorter, "_is_cloud_only", lambda stat_result: True)
+
+    actions = sort_folder(
+        downloads,
+        use_chronological=False,
+        routing_map={"Documents": str(docs)},
+        min_file_age_seconds=0,
+        skip_cloud_only=False,
+    )
+
+    assert [action["filename"] for action in actions] == ["report.pdf"]
+    assert (docs / "report.pdf").is_file()
+
+
+def test_overwrite_does_not_replace_a_cloud_only_destination(tmp_path, monkeypatch):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    docs = tmp_path / "Docs"
+    docs.mkdir()
+    source = _aged_file(downloads, "report.pdf", "new")
+    destination = docs / "report.pdf"
+    destination.write_text("old", encoding="utf-8")
+    monkeypatch.setattr(
+        ai_sorter,
+        "_is_cloud_only_path",
+        lambda path: Path(path) == destination,
+    )
+
+    actions = sort_folder(
+        downloads,
+        use_chronological=False,
+        routing_map={"Documents": str(docs)},
+        duplicate_policy="overwrite",
+        min_file_age_seconds=0,
+    )
+
+    assert actions == []
+    assert source.read_text(encoding="utf-8") == "new"
+    assert destination.read_text(encoding="utf-8") == "old"
+
+
 def test_only_exact_app_owned_files_are_protected(tmp_path, monkeypatch):
     appdata = tmp_path / "AppData"
     project = tmp_path / "Project"
@@ -329,9 +468,15 @@ def test_only_exact_app_owned_files_are_protected(tmp_path, monkeypatch):
     monkeypatch.setattr(ai_sorter, "app_data_dir", lambda: appdata)
     monkeypatch.setattr(ai_sorter, "project_root", lambda: project)
 
-    for name in ("config.json", "history.db", "stealth_organizer.log"):
+    for name in (
+        "config.json",
+        "history.db",
+        "fileorganizer.log",
+        "stealth_organizer.log",
+    ):
         _aged_file(appdata, name)
         _aged_file(project, name)
+    _aged_file(project, "fileorganizer.log.1")
     _aged_file(project, "stealth_organizer.log.1")
 
     assert sort_folder(
@@ -535,6 +680,32 @@ def test_future_dated_file_is_not_moved(tmp_path):
     assert actions == []
     assert source.is_file()
     assert not docs.exists()
+
+
+def test_all_incomplete_download_suffixes_are_skipped(tmp_path):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    docs = tmp_path / "Docs"
+    names = [
+        "download.!ut",
+        "download.bc!",
+        "download.fdmdownload",
+        "download.partial",
+        "download.crdownload",
+    ]
+    for name in names:
+        _aged_file(downloads, name)
+
+    actions = sort_folder(
+        downloads,
+        use_chronological=False,
+        routing_map={"Documents": str(docs)},
+        min_file_age_seconds=0,
+    )
+
+    assert actions == []
+    for name in names:
+        assert (downloads / name).is_file()
 
 
 def test_partial_download_sibling_blocks_move(tmp_path):

@@ -1,5 +1,5 @@
 """
-startup_manager.py - registers/unregisters FileOrganizerStealth to launch
+startup_manager.py - registers/unregisters FileOrganizer to launch
 automatically at Windows login via HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run.
 
 HKCU (not HKLM) is used deliberately: it requires no admin elevation and
@@ -10,7 +10,9 @@ tray utility.
 import os
 import sys
 
-APP_NAME = "FileOrganizerStealth"
+APP_NAME = "FileOrganizer"
+# Read-only compatibility name used to remove a pre-rename startup entry.
+LEGACY_APP_NAME = "FileOrganizerStealth"
 RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 try:
@@ -54,18 +56,70 @@ def _launch_command(main_py_path: str) -> str:
     return f'"{exe_to_use}" "{main_py_path}"'
 
 
-def startup_command() -> str | None:
-    """Return the command currently stored in the Run key, if any."""
+def _read_value(name: str) -> str | None:
     if not _WINREG_AVAILABLE:
         return None
     try:
         with winreg.OpenKey(
             winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_READ
         ) as key:
-            value, _value_type = winreg.QueryValueEx(key, APP_NAME)
+            value, _value_type = winreg.QueryValueEx(key, name)
             return str(value)
     except OSError:
         return None
+
+
+def _write_value(name: str, command: str) -> bool:
+    if not _WINREG_AVAILABLE:
+        return False
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE
+        ) as key:
+            winreg.SetValueEx(key, name, 0, winreg.REG_SZ, command)
+        return True
+    except OSError:
+        return False
+
+
+def _delete_value(name: str) -> bool:
+    if not _WINREG_AVAILABLE:
+        return False
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE
+        ) as key:
+            winreg.DeleteValue(key, name)
+        return True
+    except FileNotFoundError:
+        return True  # Already absent - not an error from the caller's view.
+    except OSError:
+        return False
+
+
+def startup_command() -> str | None:
+    """Return the command currently stored in the Run key, if any."""
+    return _read_value(APP_NAME)
+
+
+def legacy_startup_command() -> str | None:
+    """Return the Run value written before the rename, if any."""
+    return _read_value(LEGACY_APP_NAME)
+
+
+def migrate_legacy_startup(main_py_path: str) -> bool:
+    """Move an old Run entry to the new name and current executable.
+
+    Returns True when an old entry existed and was handled. The legacy value
+    is left in place if the new value cannot be written, so the user does not
+    silently lose launch-at-login.
+    """
+    if not _WINREG_AVAILABLE or legacy_startup_command() is None:
+        return False
+    if not _write_value(APP_NAME, _launch_command(main_py_path)):
+        return False
+    _delete_value(LEGACY_APP_NAME)
+    return True
 
 
 def is_startup_enabled(expected_target: str | None = None) -> bool:
@@ -86,25 +140,10 @@ def is_startup_enabled(expected_target: str | None = None) -> bool:
 
 
 def enable_startup(main_py_path: str) -> bool:
-    if not _WINREG_AVAILABLE:
-        return False
-    try:
-        command = _launch_command(main_py_path)
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE) as key:
-            winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, command)
-        return True
-    except OSError:
-        return False
+    return _write_value(APP_NAME, _launch_command(main_py_path))
 
 
 def disable_startup() -> bool:
-    if not _WINREG_AVAILABLE:
-        return False
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE) as key:
-            winreg.DeleteValue(key, APP_NAME)
-        return True
-    except FileNotFoundError:
-        return True  # Already absent - not an error from the caller's view.
-    except OSError:
-        return False
+    new_removed = _delete_value(APP_NAME)
+    legacy_removed = _delete_value(LEGACY_APP_NAME)
+    return new_removed and legacy_removed

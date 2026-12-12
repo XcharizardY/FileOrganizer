@@ -25,6 +25,7 @@ def test_missing_file_returns_defaults(tmp_path):
     assert config.duplicate_policy == "rename"
     assert config.ignore_patterns == DEFAULT_IGNORE_PATTERNS
     assert config.ignore_hidden is True
+    assert config.skip_cloud_only is True
     assert config.min_file_age_seconds == 10
 
 
@@ -108,6 +109,7 @@ def test_save_config_round_trips_utf8_paths_atomically(tmp_path):
         duplicate_policy="skip",
         ignore_patterns=["*.tmp", "~$*"],
         ignore_hidden=False,
+        skip_cloud_only=False,
         min_file_age_seconds=0,
     )
 
@@ -127,8 +129,23 @@ def test_saved_config_contains_version_and_new_defaults(tmp_path):
     assert data["config_version"] == CONFIG_VERSION
     assert data["duplicate_policy"] == "rename"
     assert data["ignore_hidden"] is True
+    assert data["skip_cloud_only"] is True
     assert data["min_file_age_seconds"] == 10
     assert data["extension_map"] == {}
+
+
+def test_older_config_without_cloud_setting_defaults_to_skipping(tmp_path):
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        json.dumps({"config_version": 5, "watch_folders": ["C:/Downloads"]}),
+        encoding="utf-8",
+    )
+
+    config = load_config(config_path)
+
+    assert config.config_version == CONFIG_VERSION
+    assert config.skip_cloud_only is True
+
 
 def test_utf8_bom_is_accepted(tmp_path):
     config_path = tmp_path / "config.json"

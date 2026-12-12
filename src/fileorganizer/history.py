@@ -23,7 +23,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from .app_paths import backups_dir, legacy_backups_dir
+from .app_paths import backups_dir, legacy_backups_dirs
 from .logger_setup import get_logger
 from .safe_move import move_no_overwrite, remove_file
 
@@ -33,7 +33,10 @@ MAX_HISTORY_ROWS = 1000
 UNDOABLE_STATUSES = {"MOVED", "MISSING", "CHANGED", "PENDING"}
 FINGERPRINT_CHUNK_BYTES = 256 * 1024
 ORPHAN_BACKUP_RETENTION_SECONDS = 30 * 24 * 60 * 60
-MAX_DASHBOARD_RETRY_ATTEMPTS = 5
+# At the 30-second dashboard retry interval this is about thirty days. The
+# queue must not grow forever, but it should survive a long holiday, an
+# extended outage, or a disconnected drive without silently losing documents.
+MAX_DASHBOARD_RETRY_ATTEMPTS = 86_400
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS move_history (
@@ -52,8 +55,10 @@ CREATE TABLE IF NOT EXISTS move_history (
     backup_size INTEGER,
     backup_mtime_ns INTEGER,
     backup_sha256 TEXT,
+    backup_created_at REAL,
     dashboard_row_id INTEGER,
-    dashboard_pending INTEGER NOT NULL DEFAULT 0
+    dashboard_pending INTEGER NOT NULL DEFAULT 0,
+    dashboard_lost INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_move_history_moved_at
@@ -82,6 +87,15 @@ CREATE TABLE IF NOT EXISTS dashboard_retry (
     attempts INTEGER NOT NULL DEFAULT 0,
     last_error TEXT
 );
+
+CREATE TABLE IF NOT EXISTS orphan_backups (
+    path_key TEXT PRIMARY KEY,
+    path TEXT NOT NULL,
+    first_seen_at REAL NOT NULL,
+    file_size INTEGER,
+    mtime_ns INTEGER,
+    sha256 TEXT
+);
 """
 
 
@@ -95,6 +109,14 @@ class UndoResult(NamedTuple):
     success: bool
     message: str
     status: str = ""
+
+
+class DashboardFailureResult(NamedTuple):
+    """Outcome of recording one dashboard-insert failure."""
+
+    queued: bool
+    attempts: int
+    dropped: bool = False
 
 
 def path_key(path: str | os.PathLike) -> str:
@@ -217,14 +239,26 @@ class MoveHistory:
                 "backup_size": "INTEGER",
                 "backup_mtime_ns": "INTEGER",
                 "backup_sha256": "TEXT",
+                "backup_created_at": "REAL",
                 "dashboard_row_id": "INTEGER",
                 "dashboard_pending": "INTEGER NOT NULL DEFAULT 0",
+                "dashboard_lost": "INTEGER NOT NULL DEFAULT 0",
             }
             for name, kind in additions.items():
                 if name not in columns:
                     connection.execute(
                         f"ALTER TABLE move_history ADD COLUMN {name} {kind}"
                     )
+            # Older rows already identify when the move (and therefore the
+            # overwrite backup) was started. Seed the dedicated timestamp so
+            # orphan cleanup can age existing backups without trusting file
+            # system timestamps.
+            connection.execute(
+                "UPDATE move_history SET backup_created_at = "
+                "CAST(strftime('%s', moved_at) AS REAL) "
+                "WHERE backup_created_at IS NULL "
+                "AND backup_path IS NOT NULL AND backup_path != ''"
+            )
             retry_columns = {
                 row["name"]
                 for row in connection.execute("PRAGMA table_info(dashboard_retry)")
@@ -245,26 +279,14 @@ class MoveHistory:
 
     @staticmethod
     def _file_fingerprint(path: str | os.PathLike) -> str | None:
-        """Return a cheap fingerprint for a backup file.
-
-        Reading very large media files end-to-end three times made overwrites
-        stall the watcher. Hashing the first and last 256 KiB still detects a
-        replaced or edited file (including one with restored metadata) while
-        keeping the work bounded.
-        """
+        """Hash every byte so backup verification detects edits anywhere."""
         digest = hashlib.sha256()
         try:
             with open(path, "rb") as source:
-                head = source.read(FINGERPRINT_CHUNK_BYTES)
-                digest.update(head)
-                try:
-                    source.seek(-FINGERPRINT_CHUNK_BYTES, os.SEEK_END)
-                except OSError:
-                    tail = b""
-                else:
-                    tail = source.read(FINGERPRINT_CHUNK_BYTES)
-                if tail and tail != head:
-                    digest.update(tail)
+                for chunk in iter(
+                    lambda: source.read(FINGERPRINT_CHUNK_BYTES), b""
+                ):
+                    digest.update(chunk)
         except OSError:
             return None
         return digest.hexdigest()
@@ -411,6 +433,21 @@ class MoveHistory:
             self._reset_connection()
             return False
 
+    def exclusion_count(self) -> int:
+        """Return the number of currently persisted sort exclusions."""
+        try:
+            connection = self._get_connection()
+            row = connection.execute(
+                "SELECT COUNT(*) FROM sort_exclusions"
+            ).fetchone()
+            self.last_error = ""
+            return int(row[0]) if row else 0
+        except (OSError, sqlite3.Error) as error:
+            self.last_error = f"Sort exclusions could not be counted: {error}"
+            logger.error(self.last_error)
+            self._reset_connection()
+            return 0
+
     def clear_all_exclusions(self) -> int:
         try:
             connection = self._get_connection()
@@ -524,10 +561,17 @@ class MoveHistory:
                 """
                 UPDATE move_history
                 SET backup_path = ?, backup_size = ?, backup_mtime_ns = ?,
-                    backup_sha256 = ?
+                    backup_sha256 = ?, backup_created_at = ?
                 WHERE id = ?
                 """,
-                (str(backup_path), file_size, mtime_ns, file_fingerprint, record_id),
+                (
+                    str(backup_path),
+                    file_size,
+                    mtime_ns,
+                    file_fingerprint,
+                    time.time(),
+                    record_id,
+                ),
             )
             connection.commit()
             self.last_error = ""
@@ -557,7 +601,8 @@ class MoveHistory:
                 SET dest_path = ?, status = 'MOVED', file_size = ?,
                     mtime_ns = ?, backup_path = COALESCE(?, backup_path),
                     backup_size = COALESCE(?, backup_size),
-                    backup_mtime_ns = COALESCE(?, backup_mtime_ns)
+                    backup_mtime_ns = COALESCE(?, backup_mtime_ns),
+                    backup_created_at = COALESCE(?, backup_created_at)
                 WHERE id = ?
                 """,
                 (
@@ -567,6 +612,7 @@ class MoveHistory:
                     backup_path,
                     backup_size,
                     backup_mtime,
+                    time.time() if backup_path else None,
                     record_id,
                 ),
             )
@@ -686,7 +732,11 @@ class MoveHistory:
 
     def recent(self, limit: int = 200) -> list[dict[str, object]]:
         try:
-            limit = max(1, min(1000, int(limit)))
+            # Normally the table holds at most MAX_HISTORY_ROWS rows, but a
+            # modified backup keeps its row beyond the pruning window. Do not
+            # hide those rows behind a hard display cap: the Move History
+            # dialog must be able to show every retained backup.
+            limit = max(1, int(limit))
             connection = self._get_connection()
             rows = connection.execute(
                 "SELECT * FROM move_history ORDER BY id DESC LIMIT ?",
@@ -768,6 +818,21 @@ class MoveHistory:
             self._reset_connection()
             return []
 
+    def dashboard_lost_count(self) -> int:
+        """Return how many moves lost their dashboard entry."""
+        try:
+            connection = self._get_connection()
+            row = connection.execute(
+                "SELECT COUNT(*) FROM move_history WHERE dashboard_lost = 1"
+            ).fetchone()
+            self.last_error = ""
+            return int(row[0]) if row else 0
+        except (OSError, sqlite3.Error) as error:
+            self.last_error = f"Dashboard losses could not be counted: {error}"
+            logger.error(self.last_error)
+            self._reset_connection()
+            return 0
+
     def complete_dashboard_log(self, record_id: int, dashboard_row_id: int) -> bool:
         try:
             connection = self._get_connection()
@@ -814,12 +879,15 @@ class MoveHistory:
         record_id: int,
         error: str,
         permanent: bool = False,
-    ) -> bool:
-        """Record one failed dashboard insert and stop blocking newer rows.
+    ) -> DashboardFailureResult:
+        """Record one failed dashboard insert and retry transient failures.
 
-        A permanent failure (for example a project that no longer exists) is
-        dropped immediately. Transient failures are retried a few times before
-        being dropped so one bad row cannot block the queue forever.
+        A permanent failure (for example a project row that was deleted) can
+        never succeed and is dropped after logging. A temporary failure (the
+        dashboard database is locked, offline, or on a disconnected drive) is
+        retried every 30 seconds for up to ``MAX_DASHBOARD_RETRY_ATTEMPTS``
+        (about thirty days) before it is dropped. The caller is responsible for
+        telling the user when a row is lost; the move remains in Move History.
         """
         try:
             connection = self._get_connection()
@@ -835,13 +903,17 @@ class MoveHistory:
                     (record_id,),
                 )
                 connection.execute(
-                    "UPDATE move_history SET dashboard_pending = 0 WHERE id = ?",
+                    "UPDATE move_history SET dashboard_pending = 0, "
+                    "dashboard_lost = 1 WHERE id = ?",
                     (record_id,),
                 )
+                reason = "permanent failure" if permanent else "retry limit"
                 logger.warning(
-                    "Dropped dashboard log for move %s after %s attempt(s): %s",
+                    "Dropped dashboard log for move %s after %s attempt(s) "
+                    "(%s): %s",
                     record_id,
                     attempts,
+                    reason,
                     error,
                 )
             else:
@@ -850,8 +922,16 @@ class MoveHistory:
                     "WHERE history_id = ?",
                     (attempts, error, record_id),
                 )
+                if attempts == 1 or attempts % 1000 == 0:
+                    logger.warning(
+                        "Dashboard log for move %s is still queued after %s "
+                        "attempt(s): %s",
+                        record_id,
+                        attempts,
+                        error,
+                    )
             connection.commit()
-            return not give_up
+            return DashboardFailureResult(not give_up, attempts, give_up)
         except (OSError, sqlite3.Error) as db_error:
             logger.error(
                 "Could not record dashboard retry failure for move %s: %s",
@@ -859,7 +939,7 @@ class MoveHistory:
                 db_error,
             )
             self._reset_connection()
-            return False
+            return DashboardFailureResult(False, 0, False)
 
     # ---- undo ------------------------------------------------------------
     def undo(self, record_id: int, force: bool = False) -> UndoResult:
@@ -932,6 +1012,29 @@ class MoveHistory:
                     f"Restored the previous destination from '{backup.name}'. "
                     f"The incoming file remains at '{source}'.",
                     "UNDONE",
+                )
+
+            if (
+                row["status"] == "PENDING"
+                and not backup_exists
+                and source.is_file()
+                and not destination.exists()
+            ):
+                # The process stopped after writing the PENDING row but before
+                # the move began. There is nothing to restore, and leaving the
+                # row behind would later surface a misleading "Missing" move.
+                connection.execute(
+                    "DELETE FROM move_history WHERE id = ? AND status = 'PENDING'",
+                    (record_id,),
+                )
+                self._discard_dashboard_retry(connection, record_id)
+                connection.commit()
+                self.last_error = ""
+                return UndoResult(
+                    True,
+                    "The interrupted move never started, so the file is still "
+                    "in its original folder.",
+                    "CANCELLED",
                 )
 
             if not destination.is_file():
@@ -1071,49 +1174,28 @@ class MoveHistory:
             )
 
     # ---- pruning ---------------------------------------------------------
-    def _remove_pruned_backup(self, row: sqlite3.Row) -> None:
-        backup_value = row["backup_path"]
-        if not backup_value:
-            return
-        backup = Path(backup_value)
-        if not backup.is_file():
-            return
-        if self._backup_changed(row, backup):
-            logger.warning(
-                "Not removing expired history backup '%s': the file was "
-                "modified since it was backed up",
-                backup,
-            )
-            return
-        logger.warning(
-            "Removing expired history backup after %s moves: '%s'",
-            self.max_rows,
-            backup,
-        )
-        try:
-            remove_file(backup)
-        except OSError as error:
-            logger.warning("Could not remove expired backup '%s': %s", backup, error)
-            return
-        with contextlib.suppress(OSError):
-            backup.parent.rmdir()
-
     def prune(self) -> None:
-        """Discard rows older than ``max_rows`` and their overwrite backups.
+        """Discard old rows once their overwrite backups can be removed.
 
-        Rows must stay visible whenever their backup is still on disk; keeping
-        an undoable backup attached to a hidden row makes it impossible to
-        find again. Expired backups are removed with the row after verifying
-        that the file still matches the signature recorded before the move.
+        A row whose backup was modified after it was recorded is kept visible.
+        Deleting that row would leave the backup behind as an anonymous orphan
+        that the retention cleanup could later remove, even though it was
+        deliberately preserved for manual review. Rows with queued dashboard
+        inserts are also retained so those documents can still appear when the
+        dashboard comes back.
         """
         try:
             connection = self._get_connection()
             rows = connection.execute(
                 """
-                SELECT id, backup_path, backup_size, backup_mtime_ns,
-                       backup_sha256
-                FROM move_history
-                WHERE id NOT IN (
+                SELECT h.id, h.backup_path, h.backup_size, h.backup_mtime_ns,
+                       h.backup_sha256, h.dashboard_pending,
+                       EXISTS(
+                           SELECT 1 FROM dashboard_retry r
+                           WHERE r.history_id = h.id
+                       ) AS has_dashboard_retry
+                FROM move_history h
+                WHERE h.id NOT IN (
                     SELECT id FROM move_history ORDER BY id DESC LIMIT ?
                 )
                 """,
@@ -1121,39 +1203,99 @@ class MoveHistory:
             ).fetchall()
             if not rows:
                 return
+            removable_ids: list[int] = []
+            for row in rows:
+                if row["dashboard_pending"] or row["has_dashboard_retry"]:
+                    # A queued dashboard insert still needs its move row for
+                    # status checks and its backup for undo. Pruning it would
+                    # silently drop the document when the dashboard returns.
+                    logger.info(
+                        "Keeping expired history row %s until its queued "
+                        "dashboard insert completes",
+                        row["id"],
+                    )
+                    continue
+                backup_value = row["backup_path"]
+                if backup_value:
+                    backup = Path(backup_value)
+                    if backup.is_file():
+                        if self._backup_changed(row, backup):
+                            logger.warning(
+                                "Keeping expired history row %s: its backup "
+                                "'%s' was modified and remains available for "
+                                "review",
+                                row["id"],
+                                backup,
+                            )
+                            continue
+                        try:
+                            remove_file(backup)
+                        except OSError as error:
+                            logger.warning(
+                                "Keeping expired history row %s because its "
+                                "backup '%s' could not be removed: %s",
+                                row["id"],
+                                backup,
+                                error,
+                            )
+                            continue
+                        with contextlib.suppress(OSError):
+                            backup.parent.rmdir()
+                removable_ids.append(int(row["id"]))
+            if not removable_ids:
+                return
             connection.executemany(
                 "DELETE FROM move_history WHERE id = ?",
-                [(row["id"],) for row in rows],
+                [(record_id,) for record_id in removable_ids],
             )
             connection.commit()
         except (OSError, sqlite3.Error) as error:
             logger.error(f"Failed to prune move history: {error}")
             self._reset_connection()
-            return
-
-        for row in rows:
-            self._remove_pruned_backup(row)
 
     def cleanup_orphan_backups(
         self,
         max_age_seconds: int = ORPHAN_BACKUP_RETENTION_SECONDS,
         roots: Iterable[str | os.PathLike] | None = None,
     ) -> int:
-        """Remove backup files that no history row references.
+        """Remove backups that have stayed unreferenced for the retention period.
 
         Orphans can be left behind by a crash between moving the destination
-        and recording the move. They are only removed after the retention
-        period, using the file's creation/change time rather than its mtime
-        (the original file may be years old).
+        and recording the move. A backup recorded in move history carries the
+        time it was created, so an interrupted overwrite that never completed
+        is removed after that timestamp is older than the retention period.
+        Backups with no history row at all start their clock when the app first
+        observes them. File creation and modification times are not used: a
+        rename on Windows preserves them, so an old original file could
+        otherwise be deleted at the next startup. If an orphan is modified, its
+        retention clock starts again.
         """
+        now = time.time()
         try:
             connection = self._get_connection()
             referenced = {
                 path_key(row["backup_path"])
                 for row in connection.execute(
                     "SELECT backup_path FROM move_history "
-                    "WHERE backup_path IS NOT NULL AND backup_path != ''"
+                    "WHERE backup_path IS NOT NULL AND backup_path != '' "
+                    "AND status != 'PENDING'"
                 )
+            }
+            # A PENDING row means the app stopped during the move. The backup
+            # is still undoable, but after the retention period it is just an
+            # abandoned copy. Its recorded creation time is authoritative.
+            pending = {
+                path_key(row["backup_path"]): row
+                for row in connection.execute(
+                    "SELECT id, backup_path, backup_size, backup_mtime_ns, "
+                    "backup_sha256, backup_created_at FROM move_history "
+                    "WHERE status = 'PENDING' AND backup_path IS NOT NULL "
+                    "AND backup_path != ''"
+                )
+            }
+            tracked = {
+                str(row["path_key"]): row
+                for row in connection.execute("SELECT * FROM orphan_backups")
             }
         except (OSError, sqlite3.Error) as error:
             logger.error("Could not list referenced backups: %s", error)
@@ -1161,7 +1303,7 @@ class MoveHistory:
             return 0
 
         if roots is None:
-            roots = (backups_dir(), legacy_backups_dir())
+            roots = (backups_dir(), *legacy_backups_dirs())
         searched: set[str] = set()
         removed = 0
         for root_value in roots:
@@ -1170,28 +1312,190 @@ class MoveHistory:
             if root_key in searched or not root.is_dir():
                 continue
             searched.add(root_key)
-            for path in root.rglob("*"):
-                if not path.is_file() or path_key(path) in referenced:
+            try:
+                paths = list(root.rglob("*"))
+            except OSError as error:
+                logger.warning(
+                    "Could not scan backup folder '%s': %s", root, error
+                )
+                continue
+            for path in paths:
+                if not path.is_file():
+                    continue
+                key = path_key(path)
+                tracked_row = tracked.get(key)
+                pending_row = pending.get(key)
+                if (
+                    pending_row is not None
+                    and pending_row["backup_created_at"] is not None
+                ):
+                    created_at = pending_row["backup_created_at"]
+                    if now - float(created_at) >= max_age_seconds:
+                        if self._backup_changed(pending_row, path):
+                            logger.info(
+                                "Keeping modified interrupted-move backup "
+                                "'%s' for review",
+                                path,
+                            )
+                            continue
+                        try:
+                            remove_file(path)
+                        except OSError as error:
+                            logger.warning(
+                                "Could not remove interrupted-move backup "
+                                "'%s': %s",
+                                path,
+                                error,
+                            )
+                            continue
+                        connection.execute(
+                            "UPDATE move_history SET backup_path = NULL, "
+                            "backup_size = NULL, backup_mtime_ns = NULL, "
+                            "backup_sha256 = NULL, backup_created_at = NULL "
+                            "WHERE id = ?",
+                            (int(pending_row["id"]),),
+                        )
+                        connection.execute(
+                            "DELETE FROM orphan_backups WHERE path_key = ?",
+                            (key,),
+                        )
+                        connection.commit()
+                        tracked.pop(key, None)
+                        removed += 1
+                        logger.warning(
+                            "Removed abandoned overwrite backup '%s' from an "
+                            "interrupted move",
+                            path,
+                        )
+                        continue
+                    # A recent or unverifiable interrupted backup is still
+                    # useful for undo. Leave it alone.
+                    continue
+                if key in referenced:
+                    if tracked_row is not None:
+                        connection.execute(
+                            "DELETE FROM orphan_backups WHERE path_key = ?",
+                            (key,),
+                        )
+                        connection.commit()
+                        tracked.pop(key, None)
                     continue
                 try:
-                    age = time.time() - path.stat().st_ctime
+                    stat_result = path.stat()
                 except OSError:
                     continue
-                if age < max_age_seconds:
+                if tracked_row is None:
+                    # Start the clock now. Never use the file's own timestamps:
+                    # a rename preserves the original creation time on Windows.
+                    connection.execute(
+                        "INSERT OR REPLACE INTO orphan_backups "
+                        "(path_key, path, first_seen_at, file_size, mtime_ns, "
+                        "sha256) VALUES (?, ?, ?, ?, ?, ?)",
+                        (
+                            key,
+                            str(path),
+                            now,
+                            stat_result.st_size,
+                            stat_result.st_mtime_ns,
+                            self._file_fingerprint(path),
+                        ),
+                    )
+                    connection.commit()
+                    logger.info(
+                        "Tracking orphaned backup '%s'; it will be removed "
+                        "after the retention period if it stays unchanged",
+                        path,
+                    )
+                    continue
+                if (
+                    tracked_row["file_size"] != stat_result.st_size
+                    or tracked_row["mtime_ns"] != stat_result.st_mtime_ns
+                ):
+                    connection.execute(
+                        "UPDATE orphan_backups SET first_seen_at = ?, "
+                        "path = ?, file_size = ?, mtime_ns = ?, sha256 = ? "
+                        "WHERE path_key = ?",
+                        (
+                            now,
+                            str(path),
+                            stat_result.st_size,
+                            stat_result.st_mtime_ns,
+                            self._file_fingerprint(path),
+                            key,
+                        ),
+                    )
+                    connection.commit()
+                    tracked.pop(key, None)
+                    logger.warning(
+                        "Orphaned backup '%s' changed; restarting its "
+                        "retention period",
+                        path,
+                    )
+                    continue
+                if now - float(tracked_row["first_seen_at"]) < max_age_seconds:
+                    continue
+                current_fingerprint = self._file_fingerprint(path)
+                stored_fingerprint = tracked_row["sha256"]
+                if (
+                    current_fingerprint is None
+                    or stored_fingerprint is None
+                    or current_fingerprint != stored_fingerprint
+                ):
+                    connection.execute(
+                        "UPDATE orphan_backups SET first_seen_at = ?, "
+                        "file_size = ?, mtime_ns = ?, sha256 = ? "
+                        "WHERE path_key = ?",
+                        (
+                            now,
+                            stat_result.st_size,
+                            stat_result.st_mtime_ns,
+                            current_fingerprint,
+                            key,
+                        ),
+                    )
+                    connection.commit()
+                    tracked.pop(key, None)
+                    logger.warning(
+                        "Orphaned backup '%s' changed or could not be "
+                        "verified; its retention period was restarted",
+                        path,
+                    )
                     continue
                 try:
                     remove_file(path)
-                    removed += 1
-                    logger.warning("Removed orphaned overwrite backup '%s'", path)
                 except OSError as error:
                     logger.warning(
                         "Could not remove orphaned backup '%s': %s", path, error
                     )
+                    continue
+                if pending_row is not None:
+                    # An older interrupted-move row had no recorded creation
+                    # time; clear its stale backup reference now that the
+                    # first-seen retention window has expired.
+                    connection.execute(
+                        "UPDATE move_history SET backup_path = NULL, "
+                        "backup_size = NULL, backup_mtime_ns = NULL, "
+                        "backup_sha256 = NULL, backup_created_at = NULL "
+                        "WHERE id = ?",
+                        (int(pending_row["id"]),),
+                    )
+                connection.execute(
+                    "DELETE FROM orphan_backups WHERE path_key = ?", (key,)
+                )
+                connection.commit()
+                tracked.pop(key, None)
+                removed += 1
+                logger.warning("Removed orphaned overwrite backup '%s'", path)
             for folder in sorted(
-                (item for item in root.rglob("*") if item.is_dir()),
+                (item for item in paths if item.is_dir()),
                 key=lambda item: len(item.parts),
                 reverse=True,
             ):
                 with contextlib.suppress(OSError):
                     folder.rmdir()
+        try:
+            connection.commit()
+        except (OSError, sqlite3.Error) as error:
+            logger.error("Could not save orphan-backup cleanup state: %s", error)
+            self._reset_connection()
         return removed

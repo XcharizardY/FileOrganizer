@@ -31,7 +31,7 @@ MANIFEST
 #   before PyInstaller builds the exe, so as to inject date/other infos into it.
 *.manifest
 *.spec
-!packaging/FileOrganizerStealth.spec
+!packaging/FileOrganizer.spec
 
 # Installer logs
 pip-log.txt
@@ -218,7 +218,7 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-# FileOrganizerStealth local move history
+# FileOrganizer local move history
 history.db*
 
 # Local user configuration (copy config.example.json to config.json if needed)

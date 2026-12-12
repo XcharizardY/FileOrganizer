@@ -13,7 +13,18 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from .app_paths import app_data_dir, backups_dir, local_app_data_dir, project_root
+from .app_paths import (
+    CRASH_LOG_FILENAME,
+    LEGACY_CRASH_LOG_FILENAME,
+    LEGACY_LOG_FILENAME,
+    LOG_FILENAME,
+    app_data_dir,
+    backups_dir,
+    legacy_app_data_dir,
+    legacy_local_app_data_dir,
+    local_app_data_dir,
+    project_root,
+)
 from .file_types import CATEGORY_SET, normalize_extension
 from .logger_setup import get_logger
 from .safe_move import PermanentMoveError, move_no_overwrite
@@ -25,6 +36,25 @@ logger = get_logger()
 # a file was deliberately future-dated; do not organize it until the clock
 # catches up, otherwise it skips the settle check and lands in a future year.
 FUTURE_MTIME_TOLERANCE_SECONDS = 2.0
+
+# NTFS limits a single filename component to 255 UTF-16 code units. Python's
+# len() counts code points, so emoji and other non-BMP characters need the
+# encoded length instead.
+MAX_FILENAME_UNITS = 255
+CHRONOLOGICAL_UNKNOWN_FOLDER = "Unknown date"
+
+# Files On-Demand placeholders are not local content. Reading one can trigger
+# a download, so these attributes are used to leave them alone unless the user
+# explicitly opts in. Python's stat module does not expose the two RECALL bits
+# on all supported versions, so define them from the Windows SDK values.
+FILE_ATTRIBUTE_OFFLINE = getattr(stat, "FILE_ATTRIBUTE_OFFLINE", 0x00001000)
+FILE_ATTRIBUTE_RECALL_ON_OPEN = 0x00040000
+FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x00400000
+CLOUD_ONLY_ATTRIBUTES = (
+    FILE_ATTRIBUTE_OFFLINE
+    | FILE_ATTRIBUTE_RECALL_ON_OPEN
+    | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+)
 
 # The watcher rescans every five seconds. Logging every skipped file on every
 # scan filled the 2 MB log within hours on a normal Downloads folder, so each
@@ -88,11 +118,15 @@ CATEGORIES = {
 # Browsers and download managers use these while a file is incomplete.
 IGNORED_EXTENSIONS = {
     ".!qb",
+    ".!ut",
     ".aria2",
+    ".bc!",
     ".crdownload",
     ".download",
+    ".fdmdownload",
     ".opdownload",
     ".part",
+    ".partial",
     ".tmp",
 }
 PARTIAL_SUFFIXES = tuple(sorted(IGNORED_EXTENSIONS))
@@ -278,6 +312,56 @@ def _extension_for(
     return Path(file_name).suffix.lower()
 
 
+def _format_mtime(mtime: float) -> str:
+    """Format an mtime for logs, falling back to a raw value if needed."""
+    try:
+        return datetime.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")
+    except (OverflowError, OSError, ValueError):
+        return repr(mtime)
+
+
+def _chronological_subfolder(mtime: float) -> str:
+    """Format an mtime, falling back when the platform cannot represent it."""
+    try:
+        return datetime.datetime.fromtimestamp(mtime).strftime("%Y/%m-%B")
+    except (OverflowError, OSError, ValueError):
+        logger.info(
+            "Modification time %r is outside the supported date range; "
+            "using '%s'",
+            mtime,
+            CHRONOLOGICAL_UNKNOWN_FOLDER,
+        )
+        return CHRONOLOGICAL_UNKNOWN_FOLDER
+
+
+def _utf16_units(value: str) -> int:
+    """Return the number of UTF-16 code units Windows counts for a name."""
+    return len(value.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def _fit_unique_filename(base_name: str, extension: str, counter: int) -> str:
+    """Build a ``name (counter).ext`` that fits the NTFS component limit."""
+    marker = f" ({counter})"
+    budget = MAX_FILENAME_UNITS - _utf16_units(marker) - _utf16_units(extension)
+    if budget < 1:
+        raise OSError(
+            "The file extension is too long to create a unique filename: "
+            f"{extension!r}"
+        )
+
+    stem = base_name
+    while stem and _utf16_units(stem) > budget:
+        # Remove one code point at a time so a surrogate pair is never split.
+        stem = stem[:-1]
+    # Windows does not allow a component to end with a space or a period.
+    stem = stem.rstrip(" .")
+    if not stem:
+        stem = "file"
+        while stem and _utf16_units(stem) > budget:
+            stem = stem[:-1]
+    return f"{stem}{marker}{extension}"
+
+
 def get_unique_path(
     target_dir: str | os.PathLike,
     filepath: str | os.PathLike,
@@ -291,7 +375,7 @@ def get_unique_path(
     counter = 1
     new_path = target_dir / filepath.name
     while new_path.exists() or new_path in reserved:
-        new_path = target_dir / f"{base_name} ({counter}){ext}"
+        new_path = target_dir / _fit_unique_filename(base_name, ext, counter)
         counter += 1
     return new_path
 
@@ -325,7 +409,12 @@ def _is_protected(file_path: Path) -> bool:
     history and log files owned by this app are untouchable.
     """
     candidate = _normalized(file_path)
-    for data_dir in (app_data_dir(), local_app_data_dir()):
+    for data_dir in (
+        app_data_dir(),
+        local_app_data_dir(),
+        legacy_app_data_dir(),
+        legacy_local_app_data_dir(),
+    ):
         normalized_dir = _normalized(data_dir)
         if candidate == normalized_dir or candidate.startswith(
             normalized_dir + os.sep
@@ -333,7 +422,14 @@ def _is_protected(file_path: Path) -> bool:
             return True
 
     legacy_root = _normalized(project_root())
-    for name in ("config.json", "history.db", "stealth_organizer.log"):
+    for name in (
+        "config.json",
+        "history.db",
+        LOG_FILENAME,
+        CRASH_LOG_FILENAME,
+        LEGACY_LOG_FILENAME,
+        LEGACY_CRASH_LOG_FILENAME,
+    ):
         protected = os.path.join(legacy_root, name)
         if candidate == protected or candidate.startswith(protected + "."):
             return True
@@ -364,6 +460,19 @@ def _is_hidden_or_system(
     return bool(attributes & hidden_bits)
 
 
+def _is_cloud_only(stat_result: os.stat_result) -> bool:
+    """Return True for an offline/cloud placeholder that may hydrate on read."""
+    attributes = getattr(stat_result, "st_file_attributes", 0)
+    return bool(attributes & CLOUD_ONLY_ATTRIBUTES)
+
+
+def _is_cloud_only_path(file_path: Path) -> bool:
+    try:
+        return _is_cloud_only(file_path.stat())
+    except OSError:
+        return False
+
+
 def _has_partial_sibling(file_path: Path) -> bool:
     return any(
         file_path.with_name(f"{file_path.name}{suffix}").exists()
@@ -377,6 +486,7 @@ def _choose_destination(
     duplicate_policy: str,
     reserved: set[Path] | None = None,
     compound_suffixes: Iterable[str] | None = None,
+    skip_cloud_only: bool = True,
 ) -> tuple[Path | None, bool, str | None]:
     """Return (destination, overwrite, skip_reason)."""
     reserved = reserved or set()
@@ -393,6 +503,10 @@ def _choose_destination(
     if duplicate_policy == "overwrite":
         if destination.exists() and destination.is_dir():
             return None, False, "destination path is a directory"
+        if skip_cloud_only and _is_cloud_only_path(destination):
+            # Hashing the old destination for the undo backup would download
+            # this placeholder, so leave it for the user to pin or replace.
+            return None, False, "destination is a cloud-only placeholder"
         if destination in reserved:
             return None, False, "destination already reserved in this scan"
         return destination, True, None
@@ -465,6 +579,7 @@ def sort_folder(
     duplicate_policy: str = "rename",
     ignore_patterns: Iterable[str] | None = None,
     ignore_hidden: bool = True,
+    skip_cloud_only: bool = True,
     min_file_age_seconds: int = 10,
     should_attempt: Callable[[str], bool] | None = None,
     is_stable: Callable[[Path, os.stat_result], bool] | None = None,
@@ -557,13 +672,17 @@ def sort_folder(
                 _log_skip(
                     file,
                     "future-dated file (mtime "
-                    f"{datetime.datetime.fromtimestamp(stat_result.st_mtime)!s})",
+                    f"{_format_mtime(stat_result.st_mtime)})",
                     warning=True,
                 )
                 continue
 
             if ignore_hidden and _is_hidden_or_system(file, stat_result):
                 _log_skip(file, "hidden or system file")
+                continue
+
+            if skip_cloud_only and _is_cloud_only(stat_result):
+                _log_skip(file, "cloud-only OneDrive/placeholder file")
                 continue
 
             if is_stable is not None:
@@ -592,9 +711,7 @@ def sort_folder(
                 target_dir = Path(custom_path) if custom_path else folder / sanitize_folder_name(base_category)
 
             if use_chronological:
-                date_subfolder = datetime.datetime.fromtimestamp(
-                    stat_result.st_mtime
-                ).strftime("%Y/%m-%B")
+                date_subfolder = _chronological_subfolder(stat_result.st_mtime)
                 target_dir = target_dir / date_subfolder
 
             # Resolve dashboard metadata (project/client/doc-type) - this is
@@ -614,6 +731,7 @@ def sort_folder(
                 duplicate_policy,
                 reserved,
                 compound_suffixes=compound_suffixes,
+                skip_cloud_only=skip_cloud_only,
             )
             if skip_reason or destination is None:
                 _log_skip(file, skip_reason or "no destination available")
@@ -638,8 +756,32 @@ def sort_folder(
             if dry_run:
                 reserved.add(destination)
             else:
+
+                def notify_move_failed(
+                    error: BaseException,
+                    _action: dict[str, Any] = action,
+                    _file_name: str = file.name,
+                ) -> None:
+                    if on_move_failed is None:
+                        return
+                    try:
+                        on_move_failed(_action, error)
+                    except Exception as callback_error:  # noqa: BLE001
+                        logger.error(
+                            f"Move-failure callback failed for "
+                            f"'{_file_name}': {callback_error}"
+                        )
+
                 if on_before_move is not None:
-                    on_before_move(action)
+                    try:
+                        on_before_move(action)
+                    except SortingAborted as move_error:
+                        # The watcher writes a PENDING history row before this
+                        # callback. An abort here means no move happened, so
+                        # let it cancel that row instead of leaving it behind.
+                        if action.get("history_id") is not None:
+                            notify_move_failed(move_error)
+                        raise
                 try:
                     for _attempt in range(5):
                         try:
@@ -672,17 +814,15 @@ def sort_folder(
                         raise OSError(
                             f"Could not find a free destination for '{file.name}'"
                         )
-                except SortingAborted:
+                except SortingAborted as move_error:
+                    # An abort from on_backup_planned (or another pre-move
+                    # callback) happens before the source is moved. Cancel the
+                    # PENDING row that on_before_move created.
+                    if action.get("history_id") is not None:
+                        notify_move_failed(move_error)
                     raise
                 except BaseException as move_error:
-                    if on_move_failed is not None:
-                        try:
-                            on_move_failed(action, move_error)
-                        except Exception as callback_error:  # noqa: BLE001
-                            logger.error(
-                                f"Move-failure callback failed for "
-                                f"'{file.name}': {callback_error}"
-                            )
+                    notify_move_failed(move_error)
                     raise
                 reserved.add(destination)
 

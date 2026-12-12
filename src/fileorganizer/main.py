@@ -14,15 +14,23 @@ from types import TracebackType
 from PyQt6.QtCore import QLockFile
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
-from .app import StealthOrganizer
-from .app_paths import migrate_legacy_data
-from .locations import CRASH_LOG_PATH, ICON_PATH, MUTEX_NAME, PROJECT_ROOT
+from . import startup_manager
+from .app import FileOrganizerApp
+from .app_paths import migrate_legacy_data, migrate_renamed_data
+from .locations import (
+    CRASH_LOG_PATH,
+    ICON_PATH,
+    LEGACY_MUTEX_NAME,
+    MUTEX_NAME,
+    PROJECT_ROOT,
+    STARTUP_TARGET,
+)
 from .logger_setup import get_logger
 from .ui import load_icon
 
 logger = get_logger()
 
-_mutex_handle = None
+_mutex_handles: list[int] = []
 _faulthandler_stream = None
 CRASH_LOG_MAX_BYTES = 2 * 1024 * 1024
 CRASH_LOG_BACKUPS = 2
@@ -102,29 +110,44 @@ def _kernel32() -> ctypes.WinDLL:
     kernel32.CreateMutexW.restype = ctypes.c_void_p
     kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
     kernel32.CloseHandle.restype = ctypes.c_bool
+    kernel32.SetLastError.argtypes = [ctypes.c_ulong]
+    kernel32.SetLastError.restype = None
     return kernel32
 
+
 def acquire_instance_mutex() -> bool:
-    """Create the named mutex the Inno Setup installer uses as AppMutex."""
-    global _mutex_handle
-    if os.name != "nt" or _mutex_handle is not None:
+    """Create the mutexes the Inno Setup installer checks as AppMutex.
+
+    The legacy mutex is held as well so an older FileOrganizerStealth build
+    and this build cannot run at the same time during an upgrade.
+    """
+    global _mutex_handles
+    if os.name != "nt" or _mutex_handles:
         return True
     kernel32 = _kernel32()
-    handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
-    if not handle:
-        return True
+    handles: list[int] = []
     ERROR_ALREADY_EXISTS = 183
-    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
-        kernel32.CloseHandle(handle)
-        return False
-    _mutex_handle = handle
+    for name in (MUTEX_NAME, LEGACY_MUTEX_NAME):
+        kernel32.SetLastError(0)
+        handle = kernel32.CreateMutexW(None, False, name)
+        if not handle:
+            for existing in handles:
+                kernel32.CloseHandle(existing)
+            return True
+        if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+            kernel32.CloseHandle(handle)
+            for existing in handles:
+                kernel32.CloseHandle(existing)
+            return False
+        handles.append(handle)
+    _mutex_handles = handles
     return True
 
 
 def instance_lock_path() -> str:
     """Return a per-user path for the single-instance lock file."""
     base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
-    folder = os.path.join(base, "FileOrganizerStealth")
+    folder = os.path.join(base, "FileOrganizer")
     try:
         os.makedirs(folder, exist_ok=True)
     except OSError:
@@ -133,25 +156,28 @@ def instance_lock_path() -> str:
 
 
 def release_instance_mutex() -> None:
-    global _mutex_handle
-    if os.name == "nt" and _mutex_handle is not None:
+    global _mutex_handles
+    if os.name != "nt" or not _mutex_handles:
+        return
+    kernel32 = _kernel32()
+    for handle in _mutex_handles:
         with contextlib.suppress(OSError):
-            _kernel32().CloseHandle(_mutex_handle)
-        _mutex_handle = None
+            kernel32.CloseHandle(handle)
+    _mutex_handles = []
 
 
 def main() -> int:
     app = QApplication(sys.argv)
-    app.setApplicationName("FileOrganizerStealth")
-    app.setApplicationDisplayName("FileOrganizerStealth")
+    app.setApplicationName("FileOrganizer")
+    app.setApplicationDisplayName("FileOrganizer")
     app.setQuitOnLastWindowClosed(False)
     app.setWindowIcon(load_icon(ICON_PATH))
 
     if not acquire_instance_mutex():
         QMessageBox.information(
             None,
-            "FileOrganizerStealth",
-            "FileOrganizerStealth is already running.",
+            "FileOrganizer",
+            "FileOrganizer is already running.",
         )
         return 1
 
@@ -159,11 +185,21 @@ def main() -> int:
     if not lock.tryLock(100):
         QMessageBox.information(
             None,
-            "FileOrganizerStealth",
-            "FileOrganizerStealth is already running.",
+            "FileOrganizer",
+            "FileOrganizer is already running.",
         )
         release_instance_mutex()
         return 1
+
+    try:
+        renamed = migrate_renamed_data()
+    except OSError as e:
+        logger.warning(f"Could not migrate pre-rename app data: {e}")
+    else:
+        if renamed:
+            logger.info(
+                f"Migrated pre-rename files to AppData: {', '.join(renamed)}"
+            )
 
     install_exception_hooks()
     try:
@@ -174,8 +210,14 @@ def main() -> int:
         if migrated:
             logger.info(f"Migrated legacy files to AppData: {', '.join(migrated)}")
 
+    startup_manager.migrate_legacy_startup(STARTUP_TARGET)
+
     try:
-        StealthOrganizer(app)
+        # Keep a strong reference for the lifetime of the event loop. Qt owns
+        # the native tray icon, but the Python wrapper (and its menu actions)
+        # is destroyed if the app object is garbage-collected, which removes
+        # the tray icon while the process keeps running.
+        _organizer = FileOrganizerApp(app)
         return app.exec()
     finally:
         lock.unlock()

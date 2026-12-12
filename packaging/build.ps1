@@ -1,7 +1,9 @@
 [CmdletBinding()]
 param(
     [switch]$Installer,
-    [switch]$SkipChecks
+    [switch]$SkipChecks,
+    [string]$CertificateThumbprint = "",
+    [string]$TimestampServer = "http://timestamp.digicert.com"
 )
 
 $ErrorActionPreference = "Stop"
@@ -32,6 +34,40 @@ function Invoke-NativeCommand {
     }
 }
 
+function Get-SignTool {
+    $command = Get-Command signtool.exe -ErrorAction SilentlyContinue
+    if ($command) {
+        return $command.Source
+    }
+    $kitRoot = if (${env:ProgramFiles(x86)}) {
+        Join-Path ${env:ProgramFiles(x86)} "Windows Kits\10\bin"
+    } else {
+        $null
+    }
+    if (-not $kitRoot -or -not (Test-Path $kitRoot)) {
+        return $null
+    }
+    return Get-ChildItem -Path $kitRoot -Recurse -Filter signtool.exe -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -match '\\x64\\signtool.exe$' } |
+        Sort-Object FullName -Descending |
+        Select-Object -First 1 -ExpandProperty FullName
+}
+
+function Invoke-CodeSign {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not $CertificateThumbprint) {
+        return
+    }
+    $signTool = Get-SignTool
+    if (-not $signTool) {
+        throw "signtool.exe was not found. Install the Windows SDK or add signtool.exe to PATH."
+    }
+    Write-Host "Signing $Path..."
+    Invoke-NativeCommand {
+        & $signTool sign /sha1 $CertificateThumbprint /fd sha256 /tr $TimestampServer /td sha256 $Path
+    } "Code signing"
+}
+
 try {
     if (-not $SkipChecks) {
         Write-Host "Running tests..."
@@ -44,15 +80,16 @@ try {
         Invoke-NativeCommand { python -m mypy } "mypy"
     }
 
-    Write-Host "Building FileOrganizerStealth with PyInstaller..."
+    Write-Host "Building FileOrganizer with PyInstaller..."
     Invoke-NativeCommand {
-        python -m PyInstaller --noconfirm --clean --distpath dist --workpath build packaging\FileOrganizerStealth.spec
+        python -m PyInstaller --noconfirm --clean --distpath dist --workpath build packaging\FileOrganizer.spec
     } "PyInstaller"
 
-    $exe = Join-Path $root "dist\FileOrganizerStealth\FileOrganizerStealth.exe"
+    $exe = Join-Path $root "dist\FileOrganizer\FileOrganizer.exe"
     if (-not (Test-Path $exe)) {
         throw "Expected executable was not created: $exe"
     }
+    Invoke-CodeSign $exe
     Write-Host "Built $exe"
 
     if ($Installer) {
@@ -69,7 +106,9 @@ try {
         }
 
         Write-Host "Compiling installer with Inno Setup..."
-        Invoke-NativeCommand { & $iscc "packaging\FileOrganizerStealth.iss" } "Inno Setup"
+        Invoke-NativeCommand { & $iscc "packaging\FileOrganizer.iss" } "Inno Setup"
+        $installer = Join-Path $root "dist\installer\FileOrganizer-Setup.exe"
+        Invoke-CodeSign $installer
         Write-Host "Installer written to dist\installer"
     }
 }

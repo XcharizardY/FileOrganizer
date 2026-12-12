@@ -1,6 +1,6 @@
-"""Versioned configuration for FileOrganizerStealth.
+"""Versioned configuration for FileOrganizer.
 
-The config file lives in %APPDATA%\\FileOrganizerStealth. Keeping the schema
+The config file lives in %APPDATA%\\FileOrganizer. Keeping the schema
 in one typed object makes it much harder for a malformed or older config file
 to crash the watcher, and gives us a place to add future settings without
 growing the parameter lists in the UI and watcher.
@@ -25,7 +25,7 @@ from .logger_setup import get_logger
 
 logger = get_logger()
 
-CONFIG_VERSION = 5
+CONFIG_VERSION = 6
 DEFAULT_IGNORE_PATTERNS = ["desktop.ini", "Thumbs.db", "~$*", ".DS_Store"]
 DUPLICATE_POLICIES = ("rename", "skip", "overwrite")
 DEFAULT_MIN_FILE_AGE_SECONDS = 10
@@ -83,6 +83,7 @@ class AppConfig:
     duplicate_policy: str = "rename"
     ignore_patterns: list[str] = field(default_factory=lambda: list(DEFAULT_IGNORE_PATTERNS))
     ignore_hidden: bool = True
+    skip_cloud_only: bool = True
     min_file_age_seconds: int = DEFAULT_MIN_FILE_AGE_SECONDS
     previewed_watch_folders: list[str] = field(default_factory=list)
     paused: bool = False
@@ -157,6 +158,7 @@ class AppConfig:
             duplicate_policy=duplicate_policy,
             ignore_patterns=ignore_patterns,
             ignore_hidden=_as_bool(data.get("ignore_hidden"), True),
+            skip_cloud_only=_as_bool(data.get("skip_cloud_only"), True),
             min_file_age_seconds=_as_age(
                 data.get("min_file_age_seconds"),
                 DEFAULT_MIN_FILE_AGE_SECONDS,

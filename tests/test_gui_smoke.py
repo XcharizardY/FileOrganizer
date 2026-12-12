@@ -1,3 +1,4 @@
+import sqlite3
 from pathlib import Path
 
 from PyQt6.QtCore import QPoint, QPointF, Qt
@@ -31,13 +32,14 @@ def test_settings_window_builds(app):
     )
     dialog = ui.SettingsWindow(config)
     try:
-        assert dialog.windowTitle().startswith("FileOrganizerStealth")
+        assert dialog.windowTitle().startswith("FileOrganizer")
         assert set(dialog.path_inputs) == set(CATEGORIES_LIST)
         assert dialog.txt_db_path.text() == ""
         assert not dialog.windowIcon().isNull()
         assert dialog.combo_duplicate.currentData() == "rename"
         assert dialog.spin_age.value() == 10
         assert dialog.chk_hidden.isChecked()
+        assert dialog.chk_cloud.isChecked()
         assert "desktop.ini" in dialog.txt_ignore_patterns.text()
         # Hint labels must be styled as labels, not checkboxes.
         assert "QLabel#checkboxHint" in dialog.styleSheet()
@@ -54,6 +56,7 @@ def test_settings_window_captures_file_handling_options(app, monkeypatch):
         )
         dialog.spin_age.setValue(45)
         dialog.chk_hidden.setChecked(False)
+        dialog.chk_cloud.setChecked(False)
         dialog.txt_ignore_patterns.setText("*.bak, temp*")
         dialog.txt_extension_map.setPlainText(
             ".psd = Images\njson: Documents"
@@ -64,6 +67,7 @@ def test_settings_window_captures_file_handling_options(app, monkeypatch):
         assert dialog.config.duplicate_policy == "skip"
         assert dialog.config.min_file_age_seconds == 45
         assert dialog.config.ignore_hidden is False
+        assert dialog.config.skip_cloud_only is False
         assert dialog.config.ignore_patterns == ["*.bak", "temp*"]
         assert dialog.config.extension_map == {
             ".psd": "Images",
@@ -119,6 +123,31 @@ def test_settings_rejects_invalid_extension_category(app, monkeypatch):
         dialog.close()
 
 
+def test_validation_worker_rejects_unrelated_dashboard_database(app, tmp_path):
+    db_path = tmp_path / "unrelated.db"
+    with sqlite3.connect(db_path) as connection:
+        connection.execute("CREATE TABLE personal_notes (body TEXT)")
+    results = []
+    worker = ui.ValidationWorker({}, [], str(db_path))
+    worker.completed.connect(results.append)
+
+    worker.run()
+
+    assert results
+    destination_errors, watch_errors = results[0]
+    assert watch_errors == []
+    assert any("not a compatible" in error for error in destination_errors)
+    assert not _dashboard_table_exists(db_path)
+
+
+def _dashboard_table_exists(path):
+    with sqlite3.connect(path) as connection:
+        return connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+            "AND name = 'project_documents'"
+        ).fetchone() is not None
+
+
 def test_validation_worker_reports_an_unexpected_exception(app, monkeypatch):
     results = []
     worker = ui.ValidationWorker({"Documents": "C:/Docs"}, ["C:/Downloads"])
@@ -172,6 +201,28 @@ def test_scan_results_dialog_builds(app):
         dialog.close()
 
 
+def test_reenable_all_skipped_requires_confirmation(app, tmp_path, monkeypatch):
+    history = MoveHistory(str(tmp_path / "history.db"))
+    source = tmp_path / "Downloads" / "report.pdf"
+    source.parent.mkdir()
+    source.write_text("keep skipped", encoding="utf-8")
+    assert history.exclude_path(source)
+    dialog = HistoryDialog(history)
+    questions = []
+    monkeypatch.setattr(
+        history_dialog.QMessageBox,
+        "question",
+        lambda *args, **kwargs: questions.append(args[2])
+        or history_dialog.QMessageBox.StandardButton.No,
+    )
+    try:
+        dialog.allow_all_resorting()
+        assert questions
+        assert history.is_excluded(source) is True
+    finally:
+        dialog.close()
+
+
 def test_history_dialog_lists_moves_and_enables_undo(app, tmp_path):
     history = MoveHistory(str(tmp_path / "history.db"))
     destination = tmp_path / "Docs" / "report.pdf"
@@ -192,6 +243,38 @@ def test_history_dialog_lists_moves_and_enables_undo(app, tmp_path):
         dialog.table.selectRow(0)
         assert dialog.btn_undo.isEnabled()
         assert dialog.btn_open.isEnabled()
+        assert dialog.btn_backups.text() == "Open Backups Folder"
+        assert dialog.btn_clean_backups.text() == "Clean Up Old Backups"
+    finally:
+        dialog.close()
+
+
+def test_history_dialog_cleans_backups_without_freezing_the_gui(
+    app, tmp_path, monkeypatch
+):
+    history = MoveHistory(str(tmp_path / "history.db"))
+    dialog = HistoryDialog(history)
+    messages = []
+    monkeypatch.setattr(
+        history_dialog.QMessageBox,
+        "question",
+        lambda *args, **kwargs: history_dialog.QMessageBox.StandardButton.Yes,
+    )
+    monkeypatch.setattr(
+        history_dialog.QMessageBox,
+        "information",
+        lambda *args, **kwargs: messages.append(args[2]),
+    )
+    monkeypatch.setattr(history, "cleanup_orphan_backups", lambda: 3)
+    try:
+        dialog.clean_up_backups()
+        worker = dialog._cleanup_worker
+        assert worker is not None
+        assert worker.wait(5000)
+        app.processEvents()
+        assert dialog._cleanup_worker is None
+        assert dialog.btn_clean_backups.isEnabled()
+        assert any("Removed 3" in message for message in messages)
     finally:
         dialog.close()
 
@@ -202,16 +285,16 @@ def test_tray_menu_exposes_controls(app, tmp_path, monkeypatch):
         min_file_age_seconds=0,
     )
     monkeypatch.setattr(
-        app_module.StealthOrganizer, "load_config", lambda self: config
+        app_module.FileOrganizerApp, "load_config", lambda self: config
     )
     monkeypatch.setattr(
         app_module, "HISTORY_PATH", str(tmp_path / "history.db")
     )
     monkeypatch.setattr(
-        app_module.StealthOrganizer, "start_watching", lambda self: None
+        app_module.FileOrganizerApp, "start_watching", lambda self: None
     )
 
-    organizer = app_module.StealthOrganizer(app)
+    organizer = app_module.FileOrganizerApp(app)
     try:
         texts = [action.text() for action in organizer.menu.actions() if action.text()]
         assert texts == [
@@ -221,6 +304,7 @@ def test_tray_menu_exposes_controls(app, tmp_path, monkeypatch):
             "Move History...",
             "Settings",
             "Open Logs",
+            "Open Backups Folder",
             "Quit Organizer",
         ]
         assert not organizer.status_action.isEnabled()
@@ -288,16 +372,16 @@ def test_tray_dialogs_receive_a_widget_parent(app, tmp_path, monkeypatch):
         min_file_age_seconds=0,
     )
     monkeypatch.setattr(
-        app_module.StealthOrganizer, "load_config", lambda self: config
+        app_module.FileOrganizerApp, "load_config", lambda self: config
     )
     monkeypatch.setattr(
         app_module, "HISTORY_PATH", str(tmp_path / "history.db")
     )
     monkeypatch.setattr(
-        app_module.StealthOrganizer, "start_watching", lambda self: None
+        app_module.FileOrganizerApp, "start_watching", lambda self: None
     )
 
-    organizer = app_module.StealthOrganizer(app)
+    organizer = app_module.FileOrganizerApp(app)
     captured = []
 
     class FakeDialog:
@@ -337,16 +421,16 @@ def test_preview_leave_keeps_existing_files_and_excludes_them(
         min_file_age_seconds=10,
     )
     monkeypatch.setattr(
-        app_module.StealthOrganizer, "load_config", lambda self: config
+        app_module.FileOrganizerApp, "load_config", lambda self: config
     )
     monkeypatch.setattr(
         app_module, "HISTORY_PATH", str(tmp_path / "history.db")
     )
     monkeypatch.setattr(
-        app_module.StealthOrganizer, "start_watching", lambda self: None
+        app_module.FileOrganizerApp, "start_watching", lambda self: None
     )
 
-    organizer = app_module.StealthOrganizer(app)
+    organizer = app_module.FileOrganizerApp(app)
     monkeypatch.setattr(organizer, "save_config", lambda config: None)
     seen = {}
 
@@ -449,16 +533,16 @@ def test_saving_settings_while_paused_keeps_paused_state(
         min_file_age_seconds=0,
     )
     monkeypatch.setattr(
-        app_module.StealthOrganizer, "load_config", lambda self: config
+        app_module.FileOrganizerApp, "load_config", lambda self: config
     )
     monkeypatch.setattr(
         app_module, "HISTORY_PATH", str(tmp_path / "history.db")
     )
     monkeypatch.setattr(
-        app_module.StealthOrganizer, "start_watching", lambda self: None
+        app_module.FileOrganizerApp, "start_watching", lambda self: None
     )
 
-    organizer = app_module.StealthOrganizer(app)
+    organizer = app_module.FileOrganizerApp(app)
     monkeypatch.setattr(organizer, "save_config", lambda cfg: None)
     organizer.pause_watching()
 

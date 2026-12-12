@@ -1,5 +1,5 @@
 import fileorganizer.app as app_module
-from fileorganizer.app import StealthOrganizer
+from fileorganizer.app import FileOrganizerApp
 
 
 class _FakeWatcherThread:
@@ -33,8 +33,8 @@ class _FakePreviewThread:
         return True
 
 
-def _empty_organizer(monkeypatch, events: list[str]) -> StealthOrganizer:
-    organizer = object.__new__(StealthOrganizer)
+def _empty_organizer(monkeypatch, events: list[str]) -> FileOrganizerApp:
+    organizer = object.__new__(FileOrganizerApp)
     organizer._quitting = False
     organizer._pending_start = True
     organizer._preview_failure = ""

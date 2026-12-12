@@ -1,1 +1,1 @@
-"""FileOrganizerStealth application package."""
+"""FileOrganizer application package."""

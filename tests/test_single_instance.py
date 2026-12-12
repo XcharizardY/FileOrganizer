@@ -21,5 +21,5 @@ def test_instance_lock_directory_is_created(tmp_path, monkeypatch):
 
     lock_path = main.instance_lock_path()
 
-    assert lock_path.startswith(str(tmp_path / "FileOrganizerStealth"))
-    assert (tmp_path / "FileOrganizerStealth").is_dir()
+    assert lock_path.startswith(str(tmp_path / "FileOrganizer"))
+    assert (tmp_path / "FileOrganizer").is_dir()

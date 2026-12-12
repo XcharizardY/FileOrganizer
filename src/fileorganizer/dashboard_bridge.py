@@ -1,5 +1,5 @@
 """
-DashboardBridge - shared SQLite bridge between FileOrganizerStealth (Python)
+DashboardBridge - shared SQLite bridge between FileOrganizer (Python)
 and FreelanceDashboard (JavaFX).
 
 The bridge only opens an existing dashboard database. It never creates a new
@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import sqlite3
 from contextlib import closing
+from pathlib import Path
 
 from .logger_setup import get_logger
 
@@ -45,6 +46,40 @@ class DashboardBridge:
             )
         self._ensure_schema()
 
+    @staticmethod
+    def _validate_schema(connection: sqlite3.Connection) -> None:
+        """Reject unrelated databases before creating our integration table."""
+        required_columns = {
+            "clients": {"id", "name"},
+            "projects": {"id", "name", "client_id", "status"},
+        }
+        for table, required in required_columns.items():
+            rows = connection.execute(
+                f"PRAGMA table_info({table})"
+            ).fetchall()
+            columns = {str(row["name"]) for row in rows}
+            if not required <= columns:
+                missing = ", ".join(sorted(required - columns))
+                raise ValueError(
+                    "The selected database is not a compatible "
+                    f"FreelanceDashboard database: '{table}' is missing "
+                    f"required columns ({missing})."
+                )
+
+    @classmethod
+    def validate_database(cls, db_path: str) -> str | None:
+        """Return a user-facing error without modifying the selected database."""
+        if not os.path.isfile(db_path):
+            return f"Database file does not exist: {db_path}"
+        try:
+            uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as connection:
+                connection.row_factory = sqlite3.Row
+                cls._validate_schema(connection)
+        except (OSError, sqlite3.Error, ValueError) as error:
+            return str(error)
+        return None
+
     def _get_connection(self) -> sqlite3.Connection:
         # 10s timeout lets Python wait if the JavaFX app is mid-write.
         conn = sqlite3.connect(self.db_path, timeout=10.0)
@@ -60,10 +95,12 @@ class DashboardBridge:
     def _ensure_schema(self) -> None:
         try:
             with closing(self._get_connection()) as conn:
+                self._validate_schema(conn)
                 conn.executescript(SCHEMA)
                 conn.commit()
-        except sqlite3.Error as e:
-            logger.error(f"Failed to ensure schema: {e}")
+        except (sqlite3.Error, ValueError) as e:
+            logger.error(f"Failed to ensure dashboard schema: {e}")
+            raise ValueError(f"FreelanceDashboard integration is unavailable: {e}") from e
 
     def get_active_projects(self) -> list[dict[str, object]]:
         """Fetch active projects + client names to match against filenames."""

@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from .app_paths import backups_dir
 from .history import UNDOABLE_STATUSES, MoveHistory, UndoResult
 from .logger_setup import get_logger
 
@@ -71,7 +72,11 @@ class UndoWorker(QThread):
                     result = UndoResult(
                         False, f"Could not undo the move: {error}", "ERROR"
                     )
-                if result.success and self.on_undone is not None:
+                if (
+                    result.success
+                    and result.status == "UNDONE"
+                    and self.on_undone is not None
+                ):
                     try:
                         record = self.history.get(record_id)
                         self.on_undone(record or {"id": record_id})
@@ -79,6 +84,36 @@ class UndoWorker(QThread):
                         logger.warning(f"Post-undo callback failed: {error}")
                 results.append((record_id, result))
             self.completed.emit(results)
+        finally:
+            self.history.close_thread_connection()
+
+
+class CleanupWorker(QThread):
+    """Remove orphaned backups without freezing the history dialog.
+
+    The cleanup hashes every candidate backup before deleting it. A large
+    backup store on a slow or network drive could otherwise block the GUI
+    thread for a long time.
+    """
+
+    completed = pyqtSignal(int, str)
+
+    def __init__(
+        self,
+        history: MoveHistory,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.history = history
+
+    def run(self) -> None:
+        try:
+            removed = self.history.cleanup_orphan_backups()
+        except Exception as error:
+            logger.exception("Unexpected orphan-backup cleanup failure")
+            self.completed.emit(0, str(error))
+        else:
+            self.completed.emit(removed, "")
         finally:
             self.history.close_thread_connection()
 
@@ -110,16 +145,25 @@ class HistoryDialog(QDialog):
         self.limit = 200
         self._more_available = False
         self._undo_worker: UndoWorker | None = None
+        self._cleanup_worker: CleanupWorker | None = None
         self._pending_force_id: int | None = None
         self._force_mode = False
         self._question_active = False
 
-        self.setWindowTitle("FileOrganizerStealth - Move History")
+        self.setWindowTitle("FileOrganizer - Move History")
         self.setMinimumSize(820, 460)
         self.setStyleSheet("""
             QDialog { background-color: #0b0b0d; }
             QLabel#dialogHeader { color: #FFFFFF; font-size: 18px; font-weight: 800; }
             QLabel#dialogSubheader { color: #86868c; font-size: 12px; }
+            QLabel#dashboardWarning {
+                color: #ffc2c2;
+                background-color: #351014;
+                border: 1px solid #7a0518;
+                border-radius: 6px;
+                padding: 8px;
+                font-size: 12px;
+            }
 
             QTableWidget {
                 background-color: #16161a;
@@ -171,6 +215,11 @@ class HistoryDialog(QDialog):
         subtitle.setObjectName("dialogSubheader")
         layout.addWidget(header)
         layout.addWidget(subtitle)
+        self.dashboard_warning = QLabel()
+        self.dashboard_warning.setObjectName("dashboardWarning")
+        self.dashboard_warning.setWordWrap(True)
+        self.dashboard_warning.hide()
+        layout.addWidget(self.dashboard_warning)
 
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(
@@ -233,6 +282,24 @@ class HistoryDialog(QDialog):
         button_row.addWidget(self.btn_close)
         layout.addLayout(button_row)
 
+        backup_row = QHBoxLayout()
+        backup_row.setSpacing(8)
+        backup_hint = QLabel(
+            "Overwrite backups are kept for Undo and can be inspected directly."
+        )
+        backup_hint.setObjectName("dialogSubheader")
+        self.btn_backups = QPushButton("Open Backups Folder")
+        self.btn_backups.setObjectName("secondaryBtn")
+        self.btn_backups.clicked.connect(self.open_backups_folder)
+        self.btn_clean_backups = QPushButton("Clean Up Old Backups")
+        self.btn_clean_backups.setObjectName("secondaryBtn")
+        self.btn_clean_backups.clicked.connect(self.clean_up_backups)
+        backup_row.addWidget(backup_hint)
+        backup_row.addStretch()
+        backup_row.addWidget(self.btn_backups)
+        backup_row.addWidget(self.btn_clean_backups)
+        layout.addLayout(backup_row)
+
         self.refresh()
 
     def refresh(self) -> None:
@@ -263,10 +330,21 @@ class HistoryDialog(QDialog):
         self.table.resizeRowsToContents()
         self._more_available = self.history.count() > len(records)
         self.btn_more.setEnabled(self._more_available and not self._busy)
+        lost_count = self.history.dashboard_lost_count()
+        if lost_count:
+            noun = "entry" if lost_count == 1 else "entries"
+            self.dashboard_warning.setText(
+                f"{lost_count} dashboard {noun} could not be created because "
+                "FreelanceDashboard stayed unavailable or rejected the row. "
+                "The files themselves are still organized and listed below."
+            )
+            self.dashboard_warning.show()
+        else:
+            self.dashboard_warning.hide()
         self._update_buttons()
 
     def show_older(self) -> None:
-        self.limit = min(1000, self.limit + 200)
+        self.limit += 200
         self.refresh()
 
     def _selected_record(self) -> dict[str, Any] | None:
@@ -283,7 +361,7 @@ class HistoryDialog(QDialog):
 
     @property
     def _busy(self) -> bool:
-        return self._undo_worker is not None
+        return self._undo_worker is not None or self._cleanup_worker is not None
 
     def _update_buttons(self) -> None:
         record = self._selected_record()
@@ -302,6 +380,8 @@ class HistoryDialog(QDialog):
         self.btn_more.setEnabled(not busy and self._more_available)
         self.btn_refresh.setEnabled(not busy)
         self.btn_close.setEnabled(not busy)
+        self.btn_backups.setEnabled(not busy)
+        self.btn_clean_backups.setEnabled(not busy)
 
     def reject(self) -> None:
         # Destroying a QThread while it is running kills the process. Keep the
@@ -448,11 +528,29 @@ class HistoryDialog(QDialog):
         self.refresh()
 
     def allow_all_resorting(self) -> None:
-        count = self.history.clear_all_exclusions()
+        count = self.history.exclusion_count()
+        if count <= 0:
+            QMessageBox.information(
+                self,
+                "Re-enable Skipped Files",
+                "There are no skipped files to re-enable.",
+            )
+            return
+        answer = QMessageBox.question(
+            self,
+            "Re-enable All Skipped Files",
+            f"Allow {count} restored file(s) to be organized again? They may "
+            "move on the next scan.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        cleared = self.history.clear_all_exclusions()
         QMessageBox.information(
             self,
             "Re-enable Skipped Files",
-            f"{count} skipped file(s) may be organized again on the next scan.",
+            f"{cleared} skipped file(s) may be organized again on the next scan.",
         )
         self.refresh()
 
@@ -480,3 +578,67 @@ class HistoryDialog(QDialog):
                 "Couldn't Open Destination",
                 f"Could not open:\n{folder}",
             )
+
+    def open_backups_folder(self) -> None:
+        folder = backups_dir()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            QMessageBox.warning(
+                self,
+                "Could Not Open Backups",
+                f"Could not create or open:\n{folder}\n\n{error}",
+            )
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
+            QMessageBox.warning(
+                self,
+                "Couldn't Open Backups",
+                f"Could not open:\n{folder}",
+            )
+
+    def clean_up_backups(self) -> None:
+        if self._busy:
+            return
+        answer = QMessageBox.question(
+            self,
+            "Clean Up Old Backups",
+            "Remove overwrite backups that no move-history entry references "
+            "and that have stayed unchanged for at least 30 days?\n\n"
+            "Backups still used by Undo, and changed backups kept for review, "
+            "are not removed.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        worker = CleanupWorker(self.history, parent=self)
+        worker.completed.connect(self._cleanup_completed)
+        worker.finished.connect(self._cleanup_worker_finished)
+        self._cleanup_worker = worker
+        self.btn_clean_backups.setText("Cleaning Up...")
+        self._update_buttons()
+        worker.start()
+
+    def _cleanup_completed(self, removed: int, error: str) -> None:
+        if error:
+            QMessageBox.warning(
+                self,
+                "Clean Up Old Backups",
+                f"Could not clean up old backups:\n{error}",
+            )
+            return
+        QMessageBox.information(
+            self,
+            "Clean Up Old Backups",
+            f"Removed {removed} old orphaned backup file(s).",
+        )
+
+    def _cleanup_worker_finished(self) -> None:
+        worker = self._cleanup_worker
+        if worker is not None:
+            worker.wait()
+        self._cleanup_worker = None
+        self.btn_clean_backups.setText("Clean Up Old Backups")
+        self.refresh()
+        self._update_buttons()

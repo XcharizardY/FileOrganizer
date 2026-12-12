@@ -13,7 +13,12 @@ import os
 import sys
 from pathlib import Path
 
-from .app_paths import app_data_dir
+from .app_paths import (
+    app_data_dir,
+    legacy_app_data_dir,
+    legacy_local_app_data_dir,
+    local_app_data_dir,
+)
 
 _PROGRAM_FILES_ENV = ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432")
 
@@ -67,10 +72,16 @@ def _protected_roots() -> list[tuple[str, str]]:
     if program_data:
         roots.append(("ProgramData", program_data))
 
-    roots.append(("FileOrganizerStealth data", str(app_data_dir())))
+    data_dirs = {
+        str(app_data_dir()): "FileOrganizer data",
+        str(local_app_data_dir()): "FileOrganizer local data",
+        str(legacy_app_data_dir()): "FileOrganizer legacy data",
+        str(legacy_local_app_data_dir()): "FileOrganizer legacy local data",
+    }
+    roots.extend((label, path) for path, label in data_dirs.items())
 
     if getattr(sys, "frozen", False):
-        roots.append(("FileOrganizerStealth install", str(Path(sys.executable).parent)))
+        roots.append(("FileOrganizer install", str(Path(sys.executable).parent)))
 
     return roots
 

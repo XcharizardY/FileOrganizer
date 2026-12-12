@@ -86,7 +86,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name="FileOrganizerStealth",
+    name="FileOrganizer",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -97,7 +97,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=str(project_root / "assets" / "FileOrganizerStealth.ico"),
+    icon=str(project_root / "assets" / "FileOrganizer.ico"),
     version=str(project_root / "packaging" / "version_info.txt"),
 )
 
@@ -108,5 +108,5 @@ coll = COLLECT(
     strip=False,
     upx=False,
     upx_exclude=[],
-    name="FileOrganizerStealth",
+    name="FileOrganizer",
 )

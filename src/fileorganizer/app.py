@@ -18,18 +18,11 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from . import config_store
 from .ai_sorter import sort_folder
+from .app_paths import backups_dir
 from .background_watcher import BackgroundWatcher
-from .config_store import (
-    AppConfig,
-    consume_load_warning,
-)
-from .config_store import (
-    load_config as load_app_config,
-)
-from .config_store import (
-    save_config as save_app_config,
-)
+from .config_store import AppConfig, consume_load_warning
 from .dashboard_bridge import DashboardBridge
 from .destination_safety import filter_routing_map, filter_watch_folders
 from .history import MoveHistory
@@ -94,6 +87,7 @@ class PreviewThread(QThread):
                         duplicate_policy=self.config.duplicate_policy,
                         ignore_patterns=self.config.ignore_patterns,
                         ignore_hidden=self.config.ignore_hidden,
+                        skip_cloud_only=self.config.skip_cloud_only,
                         should_attempt=lambda path: not self.history.is_excluded(path),
                         # A dry run is safe to preview immediately; postponing
                         # young files here would hide them from the first-scan
@@ -135,6 +129,7 @@ class WatcherThread(QThread):
     # thread; connect() in the GUI thread handles the marshal.
     files_organized = pyqtSignal(int, str)
     status_changed = pyqtSignal(int, int, str, str)
+    dashboard_rows_lost = pyqtSignal(int, str, str)
 
     def __init__(
         self,
@@ -147,6 +142,7 @@ class WatcherThread(QThread):
             history=history,
             on_files_organized=self._emit_batch,
             on_status=self.status_changed.emit,
+            on_dashboard_lost=self.dashboard_rows_lost.emit,
         )
         self.invalid_destinations = self.watcher.invalid_destinations
         self.invalid_watch_folders = self.watcher.invalid_watch_folders
@@ -183,7 +179,7 @@ class WatcherThread(QThread):
         return self.wait(timeout_ms)
 
 
-class StealthOrganizer:
+class FileOrganizerApp:
     def __init__(self, app: QApplication | None = None) -> None:
         if app is not None:
             self.app = app
@@ -194,8 +190,8 @@ class StealthOrganizer:
                 if isinstance(instance, QApplication)
                 else QApplication(sys.argv)
             )
-        self.app.setApplicationName("FileOrganizerStealth")
-        self.app.setApplicationDisplayName("FileOrganizerStealth")
+        self.app.setApplicationName("FileOrganizer")
+        self.app.setApplicationDisplayName("FileOrganizer")
         self.app.setQuitOnLastWindowClosed(False)
 
         self.app.setWindowIcon(load_icon(ICON_PATH))
@@ -210,13 +206,16 @@ class StealthOrganizer:
         self._preview_result_pending = False
         self.waiting_count = 0
         self.failed_count = 0
+        self.dashboard_lost_count = 0
+        self.dashboard_error = ""
+        self._dashboard_losses_this_run = 0
         self.last_error = ""
         self.missing_folders: list[str] = []
         self.invalid_destination_count = 0
         self.invalid_watch_folder_count = 0
         self._history_warning_shown = False
         # QDialog/QMessageBox require a QWidget parent. This hidden widget is
-        # used for dialogs opened from the tray; passing the StealthOrganizer
+        # used for dialogs opened from the tray; passing the FileOrganizerApp
         # object itself raises TypeError and killed the windowed build.
         self.ui_parent = QWidget()
         self.ui_parent.setWindowFlag(Qt.WindowType.Tool)
@@ -224,7 +223,8 @@ class StealthOrganizer:
         self.is_paused = bool(self.config.paused)
         config_warning = consume_load_warning()
         self.history = MoveHistory(HISTORY_PATH)
-        logger.info("FileOrganizerStealth starting up")
+        self.dashboard_lost_count = self.history.dashboard_lost_count()
+        logger.info("FileOrganizer starting up")
 
         self.init_tray()
         if config_warning:
@@ -233,6 +233,16 @@ class StealthOrganizer:
                 config_warning,
                 QSystemTrayIcon.MessageIcon.Warning,
                 8000,
+            )
+        if self.dashboard_lost_count:
+            noun = "entry" if self.dashboard_lost_count == 1 else "entries"
+            self.tray.showMessage(
+                "Dashboard Entries Lost",
+                f"{self.dashboard_lost_count} dashboard {noun} could not be "
+                "created. The files were still organized; open Move History "
+                "to review them.",
+                QSystemTrayIcon.MessageIcon.Warning,
+                10000,
             )
 
         if self.config.watch_folders:
@@ -244,10 +254,10 @@ class StealthOrganizer:
             self.open_settings()
 
     def load_config(self) -> AppConfig:
-        return load_app_config(CONFIG_PATH)
+        return config_store.load_config(CONFIG_PATH)
 
     def save_config(self, config: AppConfig) -> None:
-        save_app_config(CONFIG_PATH, config)
+        config_store.save_config(CONFIG_PATH, config)
 
     def init_tray(self) -> None:
         self.tray = QSystemTrayIcon()
@@ -279,6 +289,10 @@ class StealthOrganizer:
         self.logs_action = QAction("Open Logs")
         self.logs_action.triggered.connect(self.open_logs)
         self.menu.addAction(self.logs_action)
+
+        self.backups_action = QAction("Open Backups Folder")
+        self.backups_action.triggered.connect(self.open_backups)
+        self.menu.addAction(self.backups_action)
         self.menu.addSeparator()
 
         self.quit_action = QAction("Quit Organizer")
@@ -293,7 +307,7 @@ class StealthOrganizer:
         if self._quitting:
             self.status_action.setText("Stopping...")
             self.tray.setToolTip(
-                "FileOrganizerStealth\nFinishing the current move, then "
+                "FileOrganizer\nFinishing the current move, then "
                 "shutting down."
             )
             self.pause_action.setEnabled(False)
@@ -313,7 +327,16 @@ class StealthOrganizer:
 
         if folder_count and self.is_paused:
             self.status_action.setText("Paused")
-            self.tray.setToolTip("FileOrganizerStealth (Paused)")
+            tooltip = "FileOrganizer (Paused)"
+            if self.dashboard_lost_count:
+                noun = (
+                    "entry" if self.dashboard_lost_count == 1 else "entries"
+                )
+                tooltip += (
+                    f"\n{self.dashboard_lost_count} dashboard {noun} were "
+                    "dropped; the files are still organized. See the log."
+                )
+            self.tray.setToolTip(tooltip)
             self.pause_action.setText("Resume Watching")
             self.pause_action.setEnabled(True)
             self.scan_action.setEnabled(False)
@@ -322,7 +345,7 @@ class StealthOrganizer:
         if folder_count and self.preview_required:
             status = "Preview needed"
             tooltip = (
-                "FileOrganizerStealth\n"
+                "FileOrganizer\n"
                 "Choose what to do with files already in the newly watched "
                 "folder before watching starts."
             )
@@ -341,7 +364,7 @@ class StealthOrganizer:
         if folder_count and self.preview_thread is not None:
             self.status_action.setText("Preparing preview...")
             self.tray.setToolTip(
-                "FileOrganizerStealth\nScanning the new watch folder "
+                "FileOrganizer\nScanning the new watch folder "
                 "without moving anything."
             )
             self.pause_action.setText("Pause Watching")
@@ -351,7 +374,7 @@ class StealthOrganizer:
 
         if folder_count:
             status = f"Watching {folder_count} {noun}"
-            tooltip = f"FileOrganizerStealth Active\nWatching {folder_count} {noun}"
+            tooltip = f"FileOrganizer Active\nWatching {folder_count} {noun}"
 
             if self.missing_folders:
                 status += f" - {len(self.missing_folders)} unavailable"
@@ -402,6 +425,15 @@ class StealthOrganizer:
                     "\nSorting is paused after an internal sorter error. "
                     "Use Scan Now to retry."
                 )
+            if self.dashboard_lost_count:
+                noun = "entry" if self.dashboard_lost_count == 1 else "entries"
+                status += f" - {self.dashboard_lost_count} dashboard lost"
+                tooltip += (
+                    f"\n{self.dashboard_lost_count} dashboard {noun} were "
+                    "dropped after repeated failures. The files are still in "
+                    "their destinations; check the dashboard path and "
+                    "connection, then review Move History."
+                )
             if self.last_error:
                 tooltip += f"\nLast error: {self.last_error[:160]}"
             self.status_action.setText(status)
@@ -412,7 +444,7 @@ class StealthOrganizer:
             return
 
         self.status_action.setText("Idle - no watched folders")
-        self.tray.setToolTip("FileOrganizerStealth (Idle)")
+        self.tray.setToolTip("FileOrganizer (Idle)")
         self.pause_action.setText("Pause Watching")
         self.pause_action.setEnabled(False)
         self.scan_action.setEnabled(False)
@@ -647,6 +679,7 @@ class StealthOrganizer:
         self.thread = WatcherThread(self.config, self.history)
         self.thread.files_organized.connect(self.show_organize_summary)
         self.thread.status_changed.connect(self.update_health)
+        self.thread.dashboard_rows_lost.connect(self._dashboard_rows_lost)
         self.thread.finished.connect(
             lambda thread=self.thread: self._watcher_finished(thread)
         )
@@ -680,7 +713,7 @@ class StealthOrganizer:
         count = len(self.config.watch_folders)
         noun = "folder" if count == 1 else "folders"
         self.tray.showMessage(
-            "FileOrganizerStealth Active",
+            "FileOrganizer Active",
             f"Quietly organizing {count} {noun}",
             QSystemTrayIcon.MessageIcon.Information,
             2000,
@@ -728,7 +761,7 @@ class StealthOrganizer:
         self.last_error = ""
         self.update_tray_state()
         self.tray.showMessage(
-            "FileOrganizerStealth",
+            "FileOrganizer",
             "Watching paused. Files will stay where they are.",
             QSystemTrayIcon.MessageIcon.Information,
             2000,
@@ -747,7 +780,7 @@ class StealthOrganizer:
         if self.thread is not None:
             self.thread.retry_now()
             self.tray.showMessage(
-                "FileOrganizerStealth",
+                "FileOrganizer",
                 "Scanning watched folders now.",
                 QSystemTrayIcon.MessageIcon.Information,
                 1500,
@@ -779,7 +812,7 @@ class StealthOrganizer:
     def open_logs(self) -> None:
         if not os.path.exists(LOG_PATH):
             self.tray.showMessage(
-                "FileOrganizerStealth",
+                "FileOrganizer",
                 "No log entries have been written yet.",
                 QSystemTrayIcon.MessageIcon.Information,
                 2000,
@@ -789,10 +822,23 @@ class StealthOrganizer:
             os.startfile(LOG_PATH)
         except OSError as e:
             self.tray.showMessage(
-                "FileOrganizerStealth",
+                "FileOrganizer",
                 f"Could not open the log file:\n{e}",
                 QSystemTrayIcon.MessageIcon.Warning,
                 3000,
+            )
+
+    def open_backups(self) -> None:
+        folder = backups_dir()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(folder))
+        except OSError as e:
+            self.tray.showMessage(
+                "FileOrganizer",
+                f"Could not open the backups folder:\n{e}",
+                QSystemTrayIcon.MessageIcon.Warning,
+                4000,
             )
 
     def show_organize_summary(self, count: int, sample: str) -> None:
@@ -803,11 +849,33 @@ class StealthOrganizer:
         if sample:
             message += f"\n{sample}"
         self.tray.showMessage(
-            "FileOrganizerStealth",
+            "FileOrganizer",
             message,
             QSystemTrayIcon.MessageIcon.Information,
             3000,
         )
+
+    def _dashboard_rows_lost(self, total: int, reason: str, error: str) -> None:
+        # The watcher reports a cumulative count for its own lifetime; this app
+        # may already include losses loaded from the history database.
+        self.dashboard_lost_count += 1
+        self._dashboard_losses_this_run += 1
+        self.dashboard_error = error or "unknown dashboard error"
+        self.update_tray_state()
+        if (
+            self._dashboard_losses_this_run == 1
+            or self._dashboard_losses_this_run % 25 == 0
+        ):
+            noun = "entry" if self.dashboard_lost_count == 1 else "entries"
+            self.tray.showMessage(
+                "Dashboard Entries Lost",
+                f"{self.dashboard_lost_count} dashboard {noun} could not be "
+                f"created ({reason}).\n"
+                "The files were still organized; open Move History to review "
+                f"them.\nLast error: {self.dashboard_error[:180]}",
+                QSystemTrayIcon.MessageIcon.Warning,
+                10000,
+            )
 
     def update_health(
         self,
@@ -843,7 +911,7 @@ class StealthOrganizer:
     def quit_app(self) -> None:
         if self._quitting:
             return
-        logger.info("FileOrganizerStealth shutting down")
+        logger.info("FileOrganizer shutting down")
         self._quitting = True
         self._pending_start = False
         if self.preview_thread is not None:

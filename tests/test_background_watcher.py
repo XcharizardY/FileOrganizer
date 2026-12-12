@@ -1,10 +1,11 @@
+import sqlite3
 from dataclasses import replace
 from pathlib import Path
 
 import fileorganizer.ai_sorter as ai_sorter
 from fileorganizer.background_watcher import BackgroundWatcher
 from fileorganizer.config_store import AppConfig
-from fileorganizer.history import MoveHistory
+from fileorganizer.history import MAX_DASHBOARD_RETRY_ATTEMPTS, MoveHistory
 
 
 def _config(tmp_path, routing_map=None):
@@ -89,6 +90,29 @@ def test_overwrite_backup_is_recorded_in_pending_history_before_move(
     assert record["backup_path"] == observed[0]
     assert Path(record["backup_path"]).read_text(encoding="utf-8") == "old"
     assert destination.read_text(encoding="utf-8") == "new"
+
+
+def test_failed_overwrite_backup_leaves_no_pending_history(
+    tmp_path, monkeypatch
+):
+    config = replace(_config(tmp_path), duplicate_policy="overwrite")
+    downloads = Path(config.watch_folders[0])
+    docs = tmp_path / "Docs"
+    docs.mkdir()
+    source = downloads / "report.pdf"
+    destination = docs / "report.pdf"
+    source.write_text("new", encoding="utf-8")
+    destination.write_text("old", encoding="utf-8")
+    history = MoveHistory(str(tmp_path / "history.db"))
+    monkeypatch.setattr(history, "record_backup", lambda *args, **kwargs: False)
+    watcher = BackgroundWatcher(config, history=history)
+
+    assert watcher.scan_once() == []
+
+    assert watcher.history_failed is True
+    assert history.recent() == []
+    assert source.read_text(encoding="utf-8") == "new"
+    assert destination.read_text(encoding="utf-8") == "old"
 
 
 def test_scan_once_uses_custom_extension_map(tmp_path):
@@ -488,7 +512,12 @@ def _queued_history(tmp_path, count=2):
 def test_permanent_dashboard_failure_does_not_block_later_rows(tmp_path):
     config = _config(tmp_path)
     history, record_ids = _queued_history(tmp_path)
-    watcher = BackgroundWatcher(config, history=history)
+    lost = []
+    watcher = BackgroundWatcher(
+        config,
+        history=history,
+        on_dashboard_lost=lambda *args: lost.append(args),
+    )
     bridge = _FailingBridge(permanent=True)
     watcher.bridge = bridge
 
@@ -500,6 +529,38 @@ def test_permanent_dashboard_failure_does_not_block_later_rows(tmp_path):
         history.get(record_id)["dashboard_pending"] == 0
         for record_id in record_ids
     )
+    assert watcher.dashboard_lost_count == len(record_ids)
+    assert len(lost) == len(record_ids)
+    assert all(reason == "permanent failure" for _, reason, _ in lost)
+    assert history.dashboard_lost_count() == len(record_ids)
+
+
+def test_dashboard_retry_limit_reports_rows_as_lost(tmp_path):
+    config = _config(tmp_path)
+    history, record_ids = _queued_history(tmp_path)
+    lost = []
+    watcher = BackgroundWatcher(
+        config,
+        history=history,
+        on_dashboard_lost=lambda *args: lost.append(args),
+    )
+    bridge = _FailingBridge(permanent=False)
+    watcher.bridge = bridge
+    with sqlite3.connect(history.db_path) as connection:
+        connection.execute(
+            "UPDATE dashboard_retry SET attempts = ?",
+            (MAX_DASHBOARD_RETRY_ATTEMPTS - 1,),
+        )
+        connection.commit()
+
+    watcher._flush_dashboard_retries()
+
+    assert len(bridge.calls) == len(record_ids)
+    assert history.pending_dashboard_logs() == []
+    assert watcher.dashboard_lost_count == len(record_ids)
+    assert len(lost) == len(record_ids)
+    assert all(reason == "retry limit reached" for _, reason, _ in lost)
+    assert history.dashboard_lost_count() == len(record_ids)
 
 
 def test_transient_dashboard_failure_is_retried_later(tmp_path):
@@ -519,6 +580,7 @@ def test_transient_dashboard_failure_is_retried_later(tmp_path):
     assert [item["history_id"] for item in pending] == record_ids
     assert pending[0]["attempts"] == 1
     assert "deleted" in pending[0]["last_error"]
+    assert watcher.dashboard_lost_count == 0
 
 
 def test_undone_move_is_not_logged_to_dashboard(tmp_path):
