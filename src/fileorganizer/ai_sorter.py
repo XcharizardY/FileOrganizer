@@ -603,6 +603,7 @@ def sort_folder(
     on_folder_scanned: Callable[[Path], None] | None = None,
     should_stop: Callable[[], bool] | None = None,
     dry_run: bool = False,
+    preview_destinations: set[Path] | None = None,
 ) -> list[dict[str, Any]]:
     folder = Path(folder)
     routing_map = routing_map or {}
@@ -610,7 +611,11 @@ def sort_folder(
     category_map = build_extension_map(extension_map)
     compound_suffixes = tuple(category_map)
     actions: list[dict[str, Any]] = []
+    # Earlier folders in a preview have not created their destinations yet.
+    # In overwrite mode they behave like existing files, not same-scan skips.
     reserved: set[Path] = set()
+    if dry_run and preview_destinations and duplicate_policy != "overwrite":
+        reserved.update(preview_destinations)
 
     def stopped() -> bool:
         return should_stop is not None and should_stop()
@@ -747,6 +752,9 @@ def sort_folder(
             if skip_reason or destination is None:
                 _log_skip(file, skip_reason or "no destination available")
                 continue
+
+            if dry_run and duplicate_policy == "overwrite" and preview_destinations and destination in preview_destinations:
+                overwrite = True
 
             action: dict[str, Any] = {
                 "filename": file.name,

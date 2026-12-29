@@ -112,9 +112,15 @@ organized:
   **Re-enable All Skipped** in Move History.
 - **Organize Existing Files** lets the watcher organize the folder normally.
 
-The preview is a dry run: it does not create destination folders and does not
-move files. Young or still-downloading files are included in the preview so
-that the choice covers everything currently in the folder.
+The preview does not create folders or move files. If several new watch
+folders share a destination, the list accounts for duplicate names in scan
+order. The choice also covers files that are temporarily skipped, even if
+no files are ready to move yet.
+
+If a new folder is offline or cannot be read in full, it stays out of the
+watcher. Other folders that have completed their preview can still run.
+Choose **Scan Now** after reconnecting the folder to retry its preview.
+Closing the preview leaves the choice pending.
 
 The first scan also requires files to settle. A file must be at least
 `min_file_age_seconds` old (10 seconds by default) and must have the same size
