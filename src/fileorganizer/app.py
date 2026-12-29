@@ -66,52 +66,66 @@ class PreviewThread(QThread):
             safe_folders, _watch_problems = filter_watch_folders(
                 self.unseen_folders, routing_map
             )
-            available = [
-                folder
-                for folder in safe_folders
-                if not self.isInterruptionRequested() and Path(folder).is_dir()
-            ]
+            available: list[str] = []
             planned: list[dict[str, Any]] = []
             existing: list[tuple[str, int, int]] = []
-            for folder in available:
+            destinations: set[Path] = set()
+            errors: list[BaseException] = []
+
+            def record_error(_path: Path, error: BaseException) -> None:
+                errors.append(error)
+
+            for folder in safe_folders:
                 if self.isInterruptionRequested():
                     return
-                planned.extend(
-                    sort_folder(
-                        folder,
-                        use_chronological=self.config.use_chronological,
-                        routing_map=routing_map,
-                        extension_map=self.config.extension_map,
-                        sort_by_extension=self.config.sort_by_extension,
-                        active_projects=[],
-                        duplicate_policy=self.config.duplicate_policy,
-                        ignore_patterns=self.config.ignore_patterns,
-                        ignore_hidden=self.config.ignore_hidden,
-                        skip_cloud_only=self.config.skip_cloud_only,
-                        should_attempt=lambda path: not self.history.is_excluded(path),
-                        # A dry run is safe to preview immediately; postponing
-                        # young files here would hide them from the first-scan
-                        # choice and let them move later without consent.
-                        min_file_age_seconds=0,
-                        dry_run=True,
-                        should_stop=self.isInterruptionRequested,
-                    )
+                errors.clear()
+                actions = sort_folder(
+                    folder,
+                    use_chronological=self.config.use_chronological,
+                    routing_map=routing_map,
+                    extension_map=self.config.extension_map,
+                    sort_by_extension=self.config.sort_by_extension,
+                    active_projects=[],
+                    duplicate_policy=self.config.duplicate_policy,
+                    ignore_patterns=self.config.ignore_patterns,
+                    ignore_hidden=self.config.ignore_hidden,
+                    skip_cloud_only=self.config.skip_cloud_only,
+                    should_attempt=lambda path: not self.history.is_excluded(path),
+                    # A dry run is safe to preview immediately; postponing
+                    # young files here would hide them from the first-scan
+                    # choice and let them move later without consent.
+                    min_file_age_seconds=0,
+                    dry_run=True,
+                    preview_destinations=destinations,
+                    should_stop=self.isInterruptionRequested,
+                    on_folder_error=record_error,
+                    on_error=record_error,
                 )
+                if errors:
+                    logger.warning("Preview deferred for '%s': %s", folder, errors[0])
+                    continue
+
+                # Only offer a decision for folders we can enumerate in full.
+                # Otherwise "Only Organize New Files" could miss existing files.
+                signatures: list[tuple[str, int, int]] = []
                 try:
                     with os.scandir(folder) as entries:
                         for entry in entries:
+                            if self.isInterruptionRequested():
+                                return
                             if entry.is_file(follow_symlinks=False):
-                                try:
-                                    stat_result = entry.stat(follow_symlinks=False)
-                                except OSError:
-                                    continue
-                                existing.append(
+                                stat_result = entry.stat(follow_symlinks=False)
+                                signatures.append(
                                     (entry.path, stat_result.st_size, stat_result.st_mtime_ns)
                                 )
                 except OSError as error:
-                    logger.warning(
-                        f"Could not list '{folder}' for preview exclusions: {error}"
-                    )
+                    logger.warning("Preview deferred for '%s': %s", folder, error)
+                    continue
+
+                available.append(folder)
+                planned.extend(actions)
+                destinations.update(Path(action["dest_path"]) for action in actions)
+                existing.extend(signatures)
             if not self.isInterruptionRequested():
                 self.preview_ready.emit(planned, available, existing)
         except Exception as error:  # noqa: BLE001
@@ -343,11 +357,13 @@ class FileOrganizerApp:
             return
 
         if folder_count and self.preview_required:
+            pending = self._unseen_folders()
             status = "Preview needed"
+            if self.thread is not None:
+                status += f" - watching {folder_count - len(pending)}"
             tooltip = (
-                "FileOrganizer\n"
-                "Choose what to do with files already in the newly watched "
-                "folder before watching starts."
+                "FileOrganizer\nChoose Scan Now to retry the preview, "
+                "or check the folders in Settings.\n" + "\n".join(pending[:3])
             )
             if self.missing_folders:
                 status += f" - {len(self.missing_folders)} unavailable"
@@ -495,6 +511,10 @@ class FileOrganizerApp:
             self.is_paused = False
             self.start_watching()
 
+    def _unseen_folders(self) -> list[str]:
+        previewed = set(self.config.previewed_watch_folders)
+        return [path for path in self.config.watch_folders if path and path not in previewed]
+
     def _preview_unseen_folders(self) -> bool:
         """Start a background preview.
 
@@ -510,13 +530,9 @@ class FileOrganizerApp:
             # never destroys a QThread while its OS thread is alive.
             self.preview_thread.wait()
             self.preview_thread = None
-        previewed = set(self.config.previewed_watch_folders)
-        unseen = [
-            folder
-            for folder in self.config.watch_folders
-            if folder and folder not in previewed
-        ]
+        unseen = self._unseen_folders()
         if not unseen:
+            self.preview_required = False
             return True
 
         self.preview_required = False
@@ -562,7 +578,9 @@ class FileOrganizerApp:
             self._pending_start = False
             self.preview_required = True
             self.update_tray_state()
-        elif self._pending_start or self.preview_required:
+        # "Preview needed" is a status, not a request to retry. A cancelled
+        # dialog or an offline drive must wait for an explicit restart.
+        elif self._pending_start:
             self._pending_start = False
             self.start_watching()
         else:
@@ -594,8 +612,17 @@ class FileOrganizerApp:
                 self.update_tray_state()
                 return
 
+            if self.preview_thread is not None and self.preview_thread.config != self.config:
+                self._pending_start = True
+                return
+            self._pending_start = False
+            if not available:
+                self.preview_required = True
+                self.start_watching()
+                return
+
             choice = "organize"
-            if planned:
+            if planned or existing:
                 dialog = PreviewDialog(planned, self.ui_parent)
                 dialog.exec()
                 choice = dialog.choice
@@ -642,11 +669,14 @@ class FileOrganizerApp:
             except (OSError, TypeError, ValueError) as e:
                 logger.error(f"Failed to save preview state: {e}")
 
-            self.preview_required = False
+            self.preview_required = bool(self._unseen_folders())
             self._preview_failure = ""
             self.start_watching()
         finally:
             self._preview_result_pending = False
+            # QDialog.exec() can deliver finished while the dialog is open.
+            if self.preview_thread is not None and not self.preview_thread.isRunning():
+                self._preview_finished()
 
     def start_watching(self) -> None:
         if self._quitting or self.is_paused:
@@ -672,11 +702,18 @@ class FileOrganizerApp:
             self.update_tray_state()
             return
 
-        if not self._preview_unseen_folders():
+        if not self._preview_result_pending and not self._preview_unseen_folders():
             self.update_tray_state()
             return
 
-        self.thread = WatcherThread(self.config, self.history)
+        # A preview may cover only part of the watch list. Start that subset
+        # without immediately launching another preview for the rest.
+        approved = set(self.config.previewed_watch_folders)
+        ready = [path for path in self.config.watch_folders if path in approved]
+        if not ready:
+            self.update_tray_state()
+            return
+        self.thread = WatcherThread(replace(self.config, watch_folders=ready), self.history)
         self.thread.files_organized.connect(self.show_organize_summary)
         self.thread.status_changed.connect(self.update_health)
         self.thread.dashboard_rows_lost.connect(self._dashboard_rows_lost)
@@ -710,7 +747,7 @@ class FileOrganizerApp:
             )
             return
 
-        count = len(self.config.watch_folders)
+        count = len(ready)
         noun = "folder" if count == 1 else "folders"
         self.tray.showMessage(
             "FileOrganizer Active",
@@ -777,7 +814,7 @@ class FileOrganizerApp:
     def scan_now(self) -> None:
         if self.is_paused or not self.config.watch_folders:
             return
-        if self.thread is not None:
+        if self.thread is not None and not self.preview_required:
             self.thread.retry_now()
             self.tray.showMessage(
                 "FileOrganizer",

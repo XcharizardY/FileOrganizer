@@ -19,6 +19,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
+    QListWidgetItem,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -281,9 +282,9 @@ class PreviewDialog(QDialog):
         count = len(planned_actions)
         noun = "file" if count == 1 else "files"
         subtitle = QLabel(
-            f"{count} {noun} already in this folder would be organized. "
-            "Choose whether to move those existing files or only organize "
-            "files that arrive from now on."
+            f"{count} {noun} would be organized now. "
+            "Choose Only Organize New Files to leave all existing files in place "
+            "until they change, including files missing from this list."
         )
         subtitle.setObjectName("dialogSubheader")
         subtitle.setWordWrap(True)
@@ -292,9 +293,12 @@ class PreviewDialog(QDialog):
 
         listing = QListWidget()
         for action in planned_actions[:200]:
-            listing.addItem(
-                f"{action['filename']}  ->  {action['dest_path']}"
-            )
+            operation = "Back up and replace" if action.get("overwrite") else "Move"
+            source = action.get("source_path", action["filename"])
+            description = f"{operation}: {source}  ->  {action['dest_path']}"
+            item = QListWidgetItem(description)
+            item.setToolTip(description)
+            listing.addItem(item)
         if count > 200:
             listing.addItem(f"...and {count - 200} more")
         layout.addWidget(listing, stretch=1)
